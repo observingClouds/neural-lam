@@ -2,6 +2,7 @@
 from typing import Union
 
 # Third-party
+import torch
 from torch import nn
 
 # Local
@@ -124,6 +125,36 @@ class BaseHiGraphModel(BaseGraphModel):
             ]
         )
 
+        # Optional stochasticity: Gaussian noise vectors, projected to the
+        # hidden dimension and added to the mesh nodes of selected levels
+        # before the processor. The projections start near zero, so a model
+        # fine-tuned from a deterministic checkpoint starts out practically
+        # identical to it; not exactly zero, because with identical members
+        # the spread term of the fair CRPS has no gradient.
+        self.noise_dim = int(getattr(args, "noise_dim", 0))
+        self.noise_levels = (
+            [int(level) for level in args.noise_levels]
+            if self.noise_dim > 0
+            else []
+        )
+        for level in self.noise_levels:
+            if not 0 <= level < self.graph_sizes.num_levels:
+                raise ValueError(
+                    f"Noise level {level} does not exist, the mesh has "
+                    f"{self.graph_sizes.num_levels} levels"
+                )
+        if self.noise_dim > 0:
+            self.noise_proj = nn.ModuleDict(
+                {
+                    str(level): nn.Linear(
+                        self.noise_dim, args.hidden_dim, bias=False
+                    )
+                    for level in self.noise_levels
+                }
+            )
+            for proj in self.noise_proj.values():
+                nn.init.normal_(proj.weight, std=1e-2)
+
     @property
     def num_mesh_nodes(self):
         """
@@ -229,6 +260,23 @@ class BaseHiGraphModel(BaseGraphModel):
                 level_l
             ] = new_node_rep  # (B, num_mesh_nodes[l], d_h)
             mesh_up_rep[level_l - 1] = new_edge_rep  # (B, M_up[l-1], d_h)
+
+        # - NOISE -
+        # Independent per sample, mesh node and step. With gradient
+        # checkpointing the RNG state is restored on recomputation, so the
+        # backward pass sees the same noise.
+        for level_l in self.noise_levels:
+            rep = mesh_rep_levels[level_l]
+            noise = torch.randn(
+                rep.shape[0],
+                rep.shape[1],
+                self.noise_dim,
+                device=rep.device,
+                dtype=rep.dtype,
+            )
+            mesh_rep_levels[level_l] = rep + self.noise_proj[str(level_l)](
+                noise
+            )
 
         # - PROCESSOR -
         mesh_rep_levels, _, _, mesh_down_rep = self.hi_processor_step(

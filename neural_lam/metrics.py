@@ -308,6 +308,73 @@ def gated_mse(
     return mse(pred, target, gate_logits, mask, average_grid, sum_vars)
 
 
+def fair_crps(
+    pred, target, pred_std, mask=None, average_grid=True, sum_vars=True
+):
+    """
+    Fair (unbiased w.r.t. ensemble size) Continuous Ranked Probability Score
+    of an ensemble, weighted per variable like wMAE (Ferro 2014, Leutbecher
+    2019):
+
+        CRPS_fair = 1/M sum_i |x_i - y|
+                    - 1/(2 M (M-1)) sum_{i != j} |x_i - x_j|
+
+    With M = 1 (no member dimension) this reduces to the weighted MAE.
+
+    pred: (B, M, ..., N, d_state) ensemble prediction with members in dim 1,
+        or (B, ..., N, d_state) for a single member
+    target: (B, ..., N, d_state), target
+    pred_std: (d_state,) per-variable std.-dev. used for weighting
+    mask: (N,), boolean mask describing which grid nodes to use in metric
+    average_grid: boolean, if grid dimension -2 should be reduced (mean over N)
+    sum_vars: boolean, if variable dimension -1 should be reduced (sum
+        over d_state)
+
+    Returns:
+    metric_val: One of (B, ...), (B, ..., d_state), (B, ..., N),
+    (B, ..., N, d_state), depending on reduction arguments.
+    """
+    if pred.dim() == target.dim():
+        pred = pred.unsqueeze(1)
+    num_members = pred.shape[1]
+
+    skill = torch.mean(torch.abs(pred - target.unsqueeze(1)), dim=1)
+    if num_members > 1:
+        # sum over unordered pairs i < j, each pair appears twice in i != j
+        spread = sum(
+            torch.abs(pred[:, i] - pred[:, j])
+            for i in range(num_members)
+            for j in range(i + 1, num_members)
+        ) / (num_members * (num_members - 1))
+        entry_crps = skill - spread
+    else:
+        entry_crps = skill
+
+    return mask_and_reduce_metric(
+        entry_crps / pred_std,
+        mask=mask,
+        average_grid=average_grid,
+        sum_vars=sum_vars,
+    )
+
+
+def ensemble_spread(pred, mask=None, average_grid=True, sum_vars=False):
+    """
+    Ensemble variance (unbiased, over members in dim 1), averaged as
+    requested. sqrt of the grid mean is the spread to compare to the RMSE of
+    the ensemble mean (times sqrt((M+1)/M) for a finite ensemble).
+
+    pred: (B, M, ..., N, d_state)
+    Returns: (B, ..., d_state) for the default reductions
+    """
+    return mask_and_reduce_metric(
+        torch.var(pred, dim=1, unbiased=True),
+        mask=mask,
+        average_grid=average_grid,
+        sum_vars=sum_vars,
+    )
+
+
 def sorted_mse(pred, target, mask=None):
     """
     MSE between the sorted values over the grid, i.e. the squared
@@ -343,5 +410,6 @@ DEFINED_METRICS = {
     "nll": nll,
     "crps_gauss": crps_gauss,
     "crps_quantile": crps_quantile,
+    "fair_crps": fair_crps,
     "gated_mse": gated_mse,
 }

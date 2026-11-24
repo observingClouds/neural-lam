@@ -224,6 +224,30 @@ def main(input_args=None):
         help="Minimum learning rate for cosine annealing (default: 1e-4)",
     )
     parser.add_argument(
+        "--ensemble_size",
+        type=int,
+        default=1,
+        help="Number of ensemble members unrolled per sample in training and "
+        "validation, use with --loss fair_crps and --noise_dim > 0. "
+        "Evaluation always produces one member, select it with --seed "
+        "(default: 1)",
+    )
+    parser.add_argument(
+        "--noise_dim",
+        type=int,
+        default=0,
+        help="Dimension of the Gaussian noise vector added to each mesh node "
+        "of the levels in --noise_levels at every step, making the model "
+        "stochastic (hierarchical models only, default: 0 (deterministic))",
+    )
+    parser.add_argument(
+        "--noise_levels",
+        nargs="+",
+        type=int,
+        default=[1, 2],
+        help="Mesh levels (0 = finest) that receive noise (default: 1 2)",
+    )
+    parser.add_argument(
         "--val_interval",
         type=int,
         default=1,
@@ -264,6 +288,21 @@ def main(input_args=None):
         default=[0, 12],
         help="List of init times (UTC) where validation and evaluation "
         "forecasts should be started from (default: 0, 12)",
+    )
+    parser.add_argument(
+        "--eval_start_stride",
+        type=int,
+        default=1,
+        help="Evaluate only every n-th forecast start time of the eval split, "
+        "e.g. 18 for 3 h apart with 10 min steps (default: 1 (all))",
+    )
+    parser.add_argument(
+        "--eval_start_offset",
+        type=int,
+        default=0,
+        help="Index of the first forecast start time of the eval split kept "
+        "with --eval_start_stride, e.g. to align starts to full hours "
+        "(default: 0)",
     )
     parser.add_argument(
         "--save_eval_to_zarr_path",
@@ -378,6 +417,19 @@ def main(input_args=None):
     assert (
         args.load or not args.restore_opt
     ), "Can not restore opt state when not loading a checkpoint"
+    assert args.ensemble_size >= 1, "ensemble_size must be >= 1"
+    if args.ensemble_size > 1:
+        assert args.noise_dim > 0, (
+            "ensemble_size > 1 requires noise_dim > 0, otherwise all "
+            "members are identical"
+        )
+        assert args.loss == "fair_crps", (
+            "ensemble_size > 1 is only meaningful with --loss fair_crps"
+        )
+    if args.noise_dim > 0:
+        assert args.model in ("hi_lam", "hi_lam_parallel"), (
+            "noise_dim > 0 is only implemented for hierarchical models"
+        )
 
     # Get an (actual) random run id as a unique identifier
     random_run_id = random.randint(0, 9999)
@@ -424,6 +476,8 @@ def main(input_args=None):
         # Make sure that dataset provided for eval contains correct split
         eval_split=args.eval if args.eval is not None else "test",
         eval_init_times=args.eval_init_times,
+        eval_start_stride=args.eval_start_stride,
+        eval_start_offset=args.eval_start_offset,
         dynamic_time_deltas=args.dynamic_time_deltas,
         excluded_intervals=configs[0].training.excluded_intervals,
         graph_names=graph_names,

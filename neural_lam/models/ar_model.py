@@ -181,6 +181,9 @@ class ARModel(pl.LightningModule):
 
         # Instantiate loss function
         self.loss = metrics.get_metric(args.loss)
+        # Number of members unrolled per sample in training and validation
+        # (test always unrolls a single member, chosen by the seed)
+        self.ensemble_size = int(getattr(args, "ensemble_size", 1))
 
         # Optional quantile matching term added to the loss
         qm_weights = config.training.quantile_matching.weights
@@ -384,13 +387,23 @@ class ARModel(pl.LightningModule):
         """
         raise NotImplementedError("No prediction step implemented")
 
-    def unroll_prediction(self, init_states, forcing, boundary_forcing):
+    def unroll_prediction(
+        self, init_states, forcing, boundary_forcing, num_chunks=1
+    ):
         """
         Roll out prediction taking multiple autoregressive steps with model
         init_states: (B, 2, num_interior_nodes, d_f)
         forcing: (B, pred_steps, num_interior_nodes, d_static_f)
         boundary_forcing: (B, pred_steps, num_boundary_nodes, d_boundary_f)
+        num_chunks: split the batch into this many chunks within each step,
+            each with its own checkpoint, so that with gradient checkpointing
+            the recomputation in the backward pass only holds the activations
+            of one chunk (e.g. one ensemble member) at a time
         """
+        if num_chunks > 1:
+            return self._unroll_prediction_chunked(
+                init_states, forcing, boundary_forcing, num_chunks
+            )
         prev_prev_state = init_states[:, 0]
         prev_state = init_states[:, 1]
         prediction_list = []
@@ -436,6 +449,50 @@ class ARModel(pl.LightningModule):
 
         return prediction, pred_std
 
+    def _unroll_prediction_chunked(
+        self, init_states, forcing, boundary_forcing, num_chunks
+    ):
+        """
+        As unroll_prediction, but each step is applied to num_chunks chunks
+        of the batch separately. Only for deterministic-output models
+        (no output_std/quantiles/gates), as used for ensemble training.
+        """
+        chunk = lambda x: (  # noqa: E731
+            torch.chunk(x, num_chunks, dim=0)
+            if x is not None
+            else [None] * num_chunks
+        )
+        prev_prev = list(chunk(init_states[:, 0]))
+        prev = list(chunk(init_states[:, 1]))
+        prediction_list = []
+        for i in range(forcing.shape[1]):
+            forcing_step = chunk(forcing[:, i])
+            boundary_step = chunk(
+                boundary_forcing[:, i] if self.boundary_forced else None
+            )
+            new = []
+            for c in range(num_chunks):
+                pred_state, pred_std = self.unroll_ckpt_func(
+                    self.predict_step,
+                    prev[c],
+                    prev_prev[c],
+                    forcing_step[c],
+                    boundary_step[c],
+                )
+                if pred_std is not None:
+                    raise NotImplementedError(
+                        "Chunked unrolling only supports models without "
+                        "predicted std., quantiles or gates"
+                    )
+                new.append(pred_state)
+            prediction_list.append(torch.cat(new, dim=0))
+            prev_prev, prev = prev, new
+
+        prediction = torch.stack(
+            prediction_list, dim=1
+        )  # (B, pred_steps, num_interior_nodes, d_f)
+        return prediction, self.per_var_std
+
     def _sync2skip(self, flag_skip):
         # see below:
         # https://github.com/Lightning-AI/lightning/issues/5243#issuecomment-1552650013
@@ -478,7 +535,7 @@ class ARModel(pl.LightningModule):
 
         return any_invalid
 
-    def common_step(self, batch):
+    def common_step(self, batch, num_members=1):
         """
         Predict on a single batch represented as a dictionary containing:
         - init_states: (B, 2, num_grid_nodes, d_features)
@@ -487,6 +544,10 @@ class ARModel(pl.LightningModule):
         - batch_times: (B, pred_steps), times corresponding to each target step
         - graph: graph data (for all subgraphs, g2m, m2m and m2g) comprised of
           adjacency lists, static edge features, static node features
+
+        num_members: number of ensemble members to unroll from each sample.
+        If > 1, the returned prediction has shape
+        (B, num_members, pred_steps, num_interior_nodes, d_f)
         """
         if not isinstance(batch, dict):
             raise TypeError(
@@ -521,9 +582,45 @@ class ARModel(pl.LightningModule):
         boundary_forcing = batch["boundary_forcing"]
         batch_times = batch["batch_times"]
 
+        if num_members > 1:
+            if (
+                self.output_std
+                or self.num_quantiles > 0
+                or self.qm_indices.numel() > 0
+                or (
+                    hasattr(self, "gated_indices")
+                    and self.gated_indices.numel() > 0
+                )
+            ):
+                raise NotImplementedError(
+                    "Ensemble training is not implemented together with "
+                    "output_std, quantiles, quantile matching or gating"
+                )
+            # Members of a sample are consecutive along the batch dim.
+            init_states = init_states.repeat_interleave(num_members, dim=0)
+            forcing = forcing.repeat_interleave(num_members, dim=0)
+            if boundary_forcing is not None:
+                boundary_forcing = boundary_forcing.repeat_interleave(
+                    num_members, dim=0
+                )
+
         prediction, pred_std = self.unroll_prediction(
-            init_states, forcing, boundary_forcing
+            init_states,
+            forcing,
+            boundary_forcing,
+            # B*M rows in M separately checkpointed chunks of B rows, so the
+            # backward recomputation holds as much as without ensemble
+            num_chunks=(
+                num_members
+                if num_members > 1 and self.args.grad_checkpointing
+                else 1
+            ),
         )  # (B, pred_steps, num_interior_nodes, d_f)
+
+        if num_members > 1:
+            prediction = prediction.view(
+                -1, num_members, *prediction.shape[1:]
+            )  # (B, M, pred_steps, num_interior_nodes, d_f)
         # prediction: (B, pred_steps, num_interior_nodes, d_f)
         # pred_std: (B, pred_steps, num_interior_nodes, d_f) OR
         #           (B, pred_steps, num_interior_nodes, d_f, n_quantiles) OR
@@ -535,7 +632,9 @@ class ARModel(pl.LightningModule):
         """
         Train on single batch
         """
-        prediction, target, pred_std, _ = self.common_step(batch)
+        prediction, target, pred_std, _ = self.common_step(
+            batch, num_members=self.ensemble_size
+        )
 
         if hasattr(self, "gated_indices") and self.gated_indices.numel() > 0:
             # Extract gate_logits from pred_std
@@ -645,6 +744,11 @@ class ARModel(pl.LightningModule):
         #    # skip this batch altogether on all workers.
         #    return None
 
+        # RMSE and spread logs refer to the ensemble mean
+        ens_log_dict = self.ensemble_log_dict(prediction, "train")
+        if self.ensemble_size > 1:
+            prediction = prediction.mean(dim=1)
+
         entry_mses = metrics.mse(
             prediction,
             target,
@@ -668,6 +772,7 @@ class ARModel(pl.LightningModule):
             },
             "train_lr": self.trainer.optimizers[0].param_groups[0]["lr"],
             **qm_log_dict,
+            **ens_log_dict,
         }
         # feature_names = self._datastore.get_vars_names("state")
         # t2m_feat_idx = feature_names.index("t_2m")
@@ -684,6 +789,29 @@ class ARModel(pl.LightningModule):
             batch_size=batch["init_states"].shape[0],
         )
         return batch_loss
+
+    def ensemble_log_dict(self, prediction, prefix):
+        """
+        Ensemble spread per variable at the first and last unrolled step, to
+        compare with the RMSE of the ensemble mean. Empty without ensemble.
+
+        prediction: (B, M, pred_steps, num_interior_nodes, d_f)
+        """
+        if self.ensemble_size <= 1:
+            return {}
+        # (B, pred_steps, d_f) -> mean over batch, sqrt
+        spread = torch.sqrt(
+            torch.mean(
+                metrics.ensemble_spread(prediction.float()), dim=0
+            )
+        )  # (pred_steps, d_f)
+        last = spread.shape[0]
+        log_dict = {}
+        for i, v in enumerate(self._datastore.get_vars_names("state")):
+            log_dict[f"{prefix}_spread_{v}"] = spread[0, i]
+            if last > 1:
+                log_dict[f"{prefix}_spread_{v}_unroll{last}"] = spread[-1, i]
+        return log_dict
 
     def all_gather_cat(self, tensor_to_gather):
         """
@@ -702,7 +830,20 @@ class ARModel(pl.LightningModule):
         """
         Run validation on single batch
         """
-        prediction, target, pred_std, _ = self.common_step(batch)
+        prediction, target, pred_std, _ = self.common_step(
+            batch, num_members=self.ensemble_size
+        )
+
+        loss_val = self.loss(
+            prediction,
+            target,
+            pred_std,
+        )
+
+        # RMSE and spread logs refer to the ensemble mean
+        ens_log_dict = self.ensemble_log_dict(prediction, "val")
+        if self.ensemble_size > 1:
+            prediction = prediction.mean(dim=1)
 
         entry_mses = metrics.mse(
             prediction,
@@ -713,12 +854,6 @@ class ARModel(pl.LightningModule):
 
         # Compute mean RMSE for first prediction step
         mean_rmse_ar_step_1 = torch.mean(torch.sqrt(entry_mses[:, 0, :]), dim=0)
-
-        loss_val = self.loss(
-            prediction,
-            target,
-            pred_std,
-        )
         qm_log_dict = {}
         if self.qm_indices.numel() > 0:
             qm_loss, qm_per_feature = self.quantile_matching_loss(
@@ -751,6 +886,7 @@ class ARModel(pl.LightningModule):
             },
             "val_lr": self.trainer.optimizers[0].param_groups[0]["lr"],
             **qm_log_dict,
+            **ens_log_dict,
         }
         # Use the model's immediate previous state as input to the advection baseline
         # prev_state = batch['init_states'][:, 1, :, 1]  # (B, 2, num_grid_nodes, d_f)
@@ -1285,6 +1421,12 @@ class ARModel(pl.LightningModule):
         Perform any changes to state dict before loading checkpoint
         """
         loaded_state_dict = checkpoint["state_dict"]
+
+        # Fine-tuning a stochastic model from a deterministic checkpoint:
+        # take the (near-zero initialised) noise projections from this model
+        for key, val in self.state_dict().items():
+            if key.startswith("noise_proj.") and key not in loaded_state_dict:
+                loaded_state_dict[key] = val.detach().clone()
 
         # Fix for loading older models after IneractionNet refactoring, where
         # the grid MLP was moved outside the encoder InteractionNet class
