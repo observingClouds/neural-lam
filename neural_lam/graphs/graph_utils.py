@@ -138,6 +138,10 @@ def in_mesh_triangle_indices_irregular(
     mesh_trimesh = trimesh.Trimesh(vertices=mesh.vertices, faces=mesh.faces)
 
     # [num_grid_points] with mesh face indices for each grid point.
+    # NOTE: trimesh releases up to at least 5.2.2 compare the region tests
+    # in closest_point with an absolute tolerance and return a neighbouring
+    # face for many points once mesh edges are shorter than ~1e-3 (a few
+    # km). The trimesh source in pyproject.toml contains the fix.
     _, _, query_face_indices = trimesh.proximity.closest_point(
         mesh_trimesh, grid_positions
     )

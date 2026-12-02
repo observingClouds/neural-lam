@@ -126,6 +126,9 @@ allow-direct-references = true
 torch = [
     { index = "pytorch-cu126" },
 ]
+# closest_point with tolerances relative to the triangle size, needed for
+# the m2g containing triangle on fine meshes (see graph_utils)
+trimesh = { git = "https://github.com/observingClouds/trimesh", branch = "fix/closest-point-relative-tolerance" }
 
 [[tool.uv.index]]
 name = "pytorch-cu126"
