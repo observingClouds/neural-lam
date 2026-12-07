@@ -7,6 +7,7 @@ from pathlib import Path
 
 # Third-party
 # for logging the model:
+import numpy as np
 import pytorch_lightning as pl
 import torch
 from lightning_fabric.utilities import seed
@@ -25,6 +26,54 @@ MODELS = {
     "hi_lam": HiLAM,
     "hi_lam_parallel": HiLAMParallel,
 }
+
+
+def check_domains_compatible(datastores, datastores_boundary, graph_names):
+    """
+    Check that several domains (one config each) can be trained together: one
+    graph per domain, and the same variables and standardization statistics in
+    all of them (the model is built from the first domain and de-standardizes
+    every domain with its statistics).
+    """
+    if graph_names is not None:
+        if len(graph_names) != len(datastores):
+            raise ValueError(
+                f"{len(datastores)} configs but {len(graph_names)} graphs: "
+                "give one graph per config with --graph_names"
+            )
+        if len(set(graph_names)) != len(graph_names):
+            raise ValueError(f"--graph_names must be distinct: {graph_names}")
+    if len(datastores) < 2:
+        return
+
+    def compare(kind, ref, other, i, hint):
+        for category in ["state", "forcing", "static"]:
+            names_ref = ref.get_vars_names(category)
+            names = other.get_vars_names(category)
+            if list(names_ref) != list(names):
+                raise ValueError(
+                    f"{kind} {category} variables of domain {i} differ from "
+                    f"domain 0: {names} != {names_ref}"
+                )
+            if len(names_ref) == 0:
+                continue
+            st_ref = ref.get_standardization_dataarray(category=category)
+            st = other.get_standardization_dataarray(category=category)
+            for var in st_ref.data_vars:
+                if not np.allclose(st_ref[var].values, st[var].values):
+                    raise ValueError(
+                        f"{kind} standardization ({var}) of domain {i} differs "
+                        f"from domain 0. Use the same statistics for all "
+                        f"domains, e.g. {hint} pointing to the same datastore "
+                        "config in every domain config."
+                    )
+
+    for i in range(1, len(datastores)):
+        compare("interior", datastores[0], datastores[i], i,
+                "datastore.overload_stats_path")
+        if datastores_boundary[0] is not None:
+            compare("boundary", datastores_boundary[0], datastores_boundary[i], i,
+                    "datastore_boundary.overload_stats_path")
 
 
 @logger.catch
@@ -286,6 +335,20 @@ def main(input_args=None):
         help="Steps to log val loss for (default: 1 2 3 5 10 15 19)",
     )
     parser.add_argument(
+        "--limit_train_batches",
+        type=float,
+        default=1.0,
+        help="Fraction (<= 1) or number (> 1) of training batches per epoch "
+        "(default: 1.0, all; for quick tests)",
+    )
+    parser.add_argument(
+        "--limit_val_batches",
+        type=float,
+        default=1.0,
+        help="Fraction (<= 1) or number (> 1) of validation batches "
+        "(default: 1.0, all; for quick tests)",
+    )
+    parser.add_argument(
         "--metrics_watch",
         nargs="+",
         default=[],
@@ -370,6 +433,7 @@ def main(input_args=None):
     # Prepare graph metadata for graph-based models
     graph_sizes = None
     graph_names = args.graph_names if issubclass(ModelClass, BaseGraphModel) else None
+    check_domains_compatible(datastores, datastores_boundary, graph_names)
     if graph_names is not None:
         graph_root = Path(args.graph_dir) if args.graph_dir else Path(datastores[0].root_path) / "graph"
         graph_dir_path = graph_root / graph_names[0]
@@ -487,6 +551,19 @@ def main(input_args=None):
         log_every_n_steps=1,
         callbacks=callbacks,
         check_val_every_n_epoch=args.val_interval,
+        # several domains: DomainBatchSampler shards the batches over the
+        # ranks itself
+        use_distributed_sampler=len(datastores) == 1,
+        limit_train_batches=(
+            int(args.limit_train_batches)
+            if args.limit_train_batches > 1
+            else args.limit_train_batches
+        ),
+        limit_val_batches=(
+            int(args.limit_val_batches)
+            if args.limit_val_batches > 1
+            else args.limit_val_batches
+        ),
         precision=args.precision,
         num_sanity_val_steps=args.num_sanity_steps,
     )

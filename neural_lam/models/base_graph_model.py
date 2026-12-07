@@ -174,7 +174,12 @@ class BaseGraphModel(ARModel):
         self.current_graph = {
             key: move_to_device(val)
             for key, val in graph.items()
-            if key not in ["hierarchical", "boundary_static_features"]
+            if key
+            not in [
+                "hierarchical",
+                "boundary_static_features",
+                "interior_static_features",
+            ]
         }
         self.current_graph["hierarchical"] = graph["hierarchical"]
         if self.current_graph["hierarchical"] != self.hierarchical:
@@ -188,6 +193,14 @@ class BaseGraphModel(ARModel):
             self.current_boundary_static_features = graph["boundary_static_features"].to(device)
         else:
             self.current_boundary_static_features = None
+        # Same for the static features of the interior (domain-specific when
+        # training on several domains)
+        if "interior_static_features" in graph:
+            self.current_interior_static_features = graph[
+                "interior_static_features"
+            ].to(device)
+        else:
+            self.current_interior_static_features = None
 
     def prepare_clamping_params(
         self, config: NeuralLAMConfig, datastore: BaseDatastore
@@ -418,6 +431,14 @@ class BaseGraphModel(ARModel):
         batch_size = prev_state.shape[0]
         graph = self.current_graph
 
+        # Use per-domain static features if available, else model's
+        current_interior_static = (
+            self.current_interior_static_features
+            if getattr(self, "current_interior_static_features", None)
+            is not None
+            else self.interior_static_features
+        )
+
         # Create full interior node features of shape
         # (B, num_interior_nodes, interior_dim)
         interior_features = torch.cat(
@@ -425,7 +446,7 @@ class BaseGraphModel(ARModel):
                 prev_state,
                 prev_prev_state,
                 forcing,
-                self.expand_to_batch(self.interior_static_features, batch_size),
+                self.expand_to_batch(current_interior_static, batch_size),
             ),
             dim=-1,
         )

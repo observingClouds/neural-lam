@@ -1223,6 +1223,16 @@ class WeatherDatasetWithGraph(torch.utils.data.Dataset):
             da_boundary_static_features.values, dtype=torch.float32
         ).to(device=self.device)
 
+        # Same for the interior static features: they belong to the domain of
+        # this dataset, not to the datastore the model was built with
+        da_interior_static_features = self.datastore.get_dataarray(
+            category="static", split=None, standardize=True
+        )
+        if da_interior_static_features is not None:
+            self.graph_payload["interior_static_features"] = torch.tensor(
+                da_interior_static_features.values, dtype=torch.float32
+            ).to(device=self.device)
+
     def __len__(self):
         return len(self.weather_dataset)
 
@@ -1249,6 +1259,61 @@ class WeatherDatasetWithGraph(torch.utils.data.Dataset):
         collated_data = default_collate(data_without_graph)
         collated_data["graph"] = graphs[0]
         return collated_data
+
+
+class DomainBatchSampler(torch.utils.data.Sampler):
+    """
+    Batch sampler for a ConcatDataset of several domains: every batch holds
+    samples of one domain only, so that they share grid sizes and graph (the
+    collate function keeps the graph of the first sample). The batches of all
+    domains are shuffled together, so the domains are mixed over an epoch.
+
+    With torch.distributed initialized (DDP), every rank builds the same batch
+    list (same seed) and takes every world_size-th batch, truncated so that all
+    ranks run the same number of steps; Lightning's sampler injection must then
+    be off (Trainer(use_distributed_sampler=False)).
+    """
+
+    def __init__(self, concat_dataset, batch_size, shuffle, seed=0):
+        self.sizes = [len(d) for d in concat_dataset.datasets]
+        self.offsets = np.concatenate([[0], np.cumsum(self.sizes)[:-1]])
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.seed = seed
+        self.epoch = 0
+
+    def _batches(self):
+        rng = np.random.default_rng(self.seed + self.epoch)
+        batches = []
+        for offset, size in zip(self.offsets, self.sizes):
+            idx = offset + (
+                rng.permutation(size) if self.shuffle else np.arange(size)
+            )
+            batches += [
+                idx[i : i + self.batch_size].tolist()
+                for i in range(0, size, self.batch_size)
+            ]
+        if self.shuffle:
+            batches = [batches[i] for i in rng.permutation(len(batches))]
+            self.epoch += 1
+        return batches
+
+    @staticmethod
+    def _rank_and_world_size():
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            return torch.distributed.get_rank(), torch.distributed.get_world_size()
+        return 0, 1
+
+    def _num_batches(self):
+        return sum(-(-size // self.batch_size) for size in self.sizes)
+
+    def __iter__(self):
+        rank, world_size = self._rank_and_world_size()
+        batches = self._batches()[rank::world_size]
+        return iter(batches[: self._num_batches() // world_size])
+
+    def __len__(self):
+        return self._num_batches() // self._rank_and_world_size()[1]
 
 
 class WeatherDataModule(pl.LightningDataModule):
@@ -1402,7 +1467,12 @@ class WeatherDataModule(pl.LightningDataModule):
                 #     ]
                 # self.train_dataset = torch.utils.data.ConcatDataset(train_datasets)
             else:
-                train_datasets = {graph: self.make_training_dataset(time_slice=None, graph_name=graph) for graph in self.graph_names}
+                train_datasets = {
+                    graph: self.make_training_dataset(
+                        time_slice=None, graph_name=graph
+                    )
+                    for graph in (self.graph_names or [None])
+                }
                 if self.graph_names is not None:
                     train_datasets = [
                         WeatherDatasetWithGraph(
@@ -1417,38 +1487,35 @@ class WeatherDataModule(pl.LightningDataModule):
                     train_datasets = list(train_datasets.values())
                 self.train_dataset = torch.utils.data.ConcatDataset(train_datasets)
 
-            self.val_dataset = WeatherDataset(
-                datastore=list(self._datastores.values())[0],
-                datastore_boundary=list(self._datastores_boundary.values())[0],
-                split="val",
-                ar_steps=self.ar_steps_eval,
-                standardize=self.standardize,
-                num_past_forcing_steps=self.num_past_forcing_steps,
-                num_future_forcing_steps=self.num_future_forcing_steps,
-                num_past_boundary_steps=self.num_past_boundary_steps,
-                num_future_boundary_steps=self.num_future_boundary_steps,
-                interior_subsample_step=self.interior_subsample_step,
-                boundary_subsample_step=self.boundary_subsample_step,
-                dynamic_time_deltas=self.dynamic_time_deltas,
+            self.val_dataset = self._make_eval_dataset(
+                split="val", graph_names=self.graph_names
             )
-
-            if self.eval_init_times:
-                self.val_dataset = EvalSubsetWrapper(
-                    self.val_dataset, self.eval_init_times
-                )
-            if self.graph_names is not None:
-                self.val_dataset = WeatherDatasetWithGraph(
-                    self.val_dataset,
-                    graph_name=self.graph_names[0],
-                    device=self.graph_device,
-                    graph_dir=self.graph_dir,
-                )
 
         if stage == "test" or stage is None:
-            self.test_dataset = WeatherDataset(
-                datastore=list(self._datastores.values())[0],
-                datastore_boundary=list(self._datastores_boundary.values())[0],
+            if self.graph_names is not None and len(self.graph_names) > 1:
+                warnings.warn(
+                    "Evaluating on the first domain only "
+                    f"({self.graph_names[0]}); evaluate the other domains "
+                    "with one --config_paths/--graph_names each"
+                )
+            self.test_dataset = self._make_eval_dataset(
                 split=self.eval_split,
+                graph_names=(
+                    None if self.graph_names is None else self.graph_names[:1]
+                ),
+            )
+
+    def _make_eval_dataset(self, split, graph_names):
+        """
+        Evaluation dataset of the given split: one per domain (with its graph),
+        concatenated if there are several.
+        """
+        datasets = []
+        for graph_name in graph_names if graph_names is not None else [None]:
+            dataset = WeatherDataset(
+                datastore=self._datastores[graph_name],
+                datastore_boundary=self._datastores_boundary[graph_name],
+                split=split,
                 ar_steps=self.ar_steps_eval,
                 standardize=self.standardize,
                 num_past_forcing_steps=self.num_past_forcing_steps,
@@ -1460,49 +1527,50 @@ class WeatherDataModule(pl.LightningDataModule):
                 dynamic_time_deltas=self.dynamic_time_deltas,
             )
             if self.eval_init_times:
-                self.test_dataset = EvalSubsetWrapper(
-                    self.test_dataset, self.eval_init_times
-                )
-            if self.graph_names is not None:
-                self.test_dataset = WeatherDatasetWithGraph(
-                    self.test_dataset,
-                    graph_name=self.graph_names[0],
+                dataset = EvalSubsetWrapper(dataset, self.eval_init_times)
+            if graph_name is not None:
+                dataset = WeatherDatasetWithGraph(
+                    dataset,
+                    graph_name=graph_name,
                     device=self.graph_device,
                     graph_dir=self.graph_dir,
                 )
+            datasets.append(dataset)
+        if len(datasets) == 1:
+            return datasets[0]
+        return torch.utils.data.ConcatDataset(datasets)
+
+    def _dataloader(self, dataset, shuffle):
+        """Dataloader; batches never mix the domains of a ConcatDataset."""
+        kwargs = dict(
+            num_workers=self.num_workers,
+            multiprocessing_context=self.multiprocessing_context,
+            persistent_workers=True,
+            collate_fn=self._collate_fn,
+        )
+        if (
+            isinstance(dataset, torch.utils.data.ConcatDataset)
+            and len(dataset.datasets) > 1
+        ):
+            return torch.utils.data.DataLoader(
+                dataset,
+                batch_sampler=DomainBatchSampler(
+                    dataset, batch_size=self.batch_size, shuffle=shuffle
+                ),
+                **kwargs,
+            )
+        return torch.utils.data.DataLoader(
+            dataset, batch_size=self.batch_size, shuffle=shuffle, **kwargs
+        )
 
     def train_dataloader(self):
         """Load train dataset."""
-        return torch.utils.data.DataLoader(
-            self.train_dataset,
-            batch_size=self.batch_size,
-            num_workers=self.num_workers,
-            shuffle=True,
-            multiprocessing_context=self.multiprocessing_context,
-            persistent_workers=True,
-            collate_fn=self._collate_fn,
-        )
+        return self._dataloader(self.train_dataset, shuffle=True)
 
     def val_dataloader(self):
         """Load validation dataset."""
-        return torch.utils.data.DataLoader(
-            self.val_dataset,
-            batch_size=self.batch_size,
-            num_workers=self.num_workers,
-            shuffle=False,
-            multiprocessing_context=self.multiprocessing_context,
-            persistent_workers=True,
-            collate_fn=self._collate_fn,
-        )
+        return self._dataloader(self.val_dataset, shuffle=False)
 
     def test_dataloader(self):
         """Load test dataset."""
-        return torch.utils.data.DataLoader(
-            self.test_dataset,
-            batch_size=self.batch_size,
-            num_workers=self.num_workers,
-            shuffle=False,
-            multiprocessing_context=self.multiprocessing_context,
-            persistent_workers=True,
-            collate_fn=self._collate_fn,
-        )
+        return self._dataloader(self.test_dataset, shuffle=False)
