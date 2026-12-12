@@ -118,6 +118,9 @@ def mse(pred, target, pred_std, mask=None, average_grid=True, sum_vars=True):
     metric_val: One of (...,), (..., d_state), (..., N), (..., N, d_state),
     depending on reduction arguments.
     """
+    if pred_std is None:
+        pred_std = torch.ones_like(pred)
+
     # Replace pred_std with constant ones
     return wmse(
         pred, target, torch.ones_like(pred_std), mask, average_grid, sum_vars
@@ -173,6 +176,9 @@ def mae(pred, target, pred_std, mask=None, average_grid=True, sum_vars=True):
     metric_val: One of (...,), (..., d_state), (..., N), (..., N, d_state),
     depending on reduction arguments.
     """
+    if pred_std is None:
+        pred_std = torch.ones_like(pred)
+
     # Replace pred_std with constant ones
     return wmae(
         pred, target, torch.ones_like(pred_std), mask, average_grid, sum_vars
@@ -243,6 +249,159 @@ def crps_gauss(
     )
 
 
+def crps_quantile(
+    pred, target, pred_quantiles, mask=None, average_grid=True, sum_vars=True
+):
+    """
+    Quantile-based CRPS (Mean Pinball Loss)
+
+    (...,) is any number of batch dimensions, potentially different
+            but broadcastable
+    pred: (..., N, d_state), prediction (mean, ignored for this metric)
+    target: (..., N, d_state), target
+    pred_quantiles: (..., N, d_state, n_quantiles), predicted quantiles
+    mask: (N,), boolean mask describing which grid nodes to use in metric
+    average_grid: boolean, if grid dimension -2 should be reduced (mean over N)
+    sum_vars: boolean, if variable dimension -1 should be reduced (sum
+        over d_state)
+
+    Returns:
+    metric_val: One of (...,), (..., d_state), (..., N), (..., N, d_state),
+    depending on reduction arguments.
+    """
+    n_quantiles = pred_quantiles.shape[-1]
+    # equally spaced quantiles: 1/(n+1), 2/(n+1), ..., n/(n+1)
+    quantiles = torch.linspace(
+        1 / (n_quantiles + 1),
+        n_quantiles / (n_quantiles + 1),
+        n_quantiles,
+        device=pred.device,
+    )
+
+    # pred_quantiles: (..., N, d_state, n_quantiles)
+    # target: (..., N, d_state) -> (..., N, d_state, 1)
+    errors = target.unsqueeze(-1) - pred_quantiles
+    pinball_loss = torch.max(
+        quantiles * errors, (quantiles - 1) * errors
+    )  # (..., N, d_state, n_quantiles)
+
+    # Average over quantiles
+    entry_crps = 2 * torch.mean(
+        pinball_loss, dim=-1
+    )  # (..., N, d_state). Factor 2 for scaling
+
+    return mask_and_reduce_metric(
+        entry_crps, mask=mask, average_grid=average_grid, sum_vars=sum_vars
+    )
+
+
+def gated_mse(
+    pred, target, gate_logits, mask=None, average_grid=True, sum_vars=True
+):
+    """
+    MSE loss with a gating component for specific features.
+    gate_logits: (..., N, num_gated)
+    """
+    # This is currently handled directly in training_step in ARModel
+    # to allow for proper integration with existing loss functions and
+    # standardization stats.
+    return mse(pred, target, gate_logits, mask, average_grid, sum_vars)
+
+
+def fair_crps(
+    pred, target, pred_std, mask=None, average_grid=True, sum_vars=True
+):
+    """
+    Fair (unbiased w.r.t. ensemble size) Continuous Ranked Probability Score
+    of an ensemble, weighted per variable like wMAE (Ferro 2014, Leutbecher
+    2019):
+
+        CRPS_fair = 1/M sum_i |x_i - y|
+                    - 1/(2 M (M-1)) sum_{i != j} |x_i - x_j|
+
+    With M = 1 (no member dimension) this reduces to the weighted MAE.
+
+    pred: (B, M, ..., N, d_state) ensemble prediction with members in dim 1,
+        or (B, ..., N, d_state) for a single member
+    target: (B, ..., N, d_state), target
+    pred_std: (d_state,) per-variable std.-dev. used for weighting
+    mask: (N,), boolean mask describing which grid nodes to use in metric
+    average_grid: boolean, if grid dimension -2 should be reduced (mean over N)
+    sum_vars: boolean, if variable dimension -1 should be reduced (sum
+        over d_state)
+
+    Returns:
+    metric_val: One of (B, ...), (B, ..., d_state), (B, ..., N),
+    (B, ..., N, d_state), depending on reduction arguments.
+    """
+    if pred.dim() == target.dim():
+        pred = pred.unsqueeze(1)
+    num_members = pred.shape[1]
+
+    skill = torch.mean(torch.abs(pred - target.unsqueeze(1)), dim=1)
+    if num_members > 1:
+        # sum over unordered pairs i < j, each pair appears twice in i != j
+        spread = sum(
+            torch.abs(pred[:, i] - pred[:, j])
+            for i in range(num_members)
+            for j in range(i + 1, num_members)
+        ) / (num_members * (num_members - 1))
+        entry_crps = skill - spread
+    else:
+        entry_crps = skill
+
+    return mask_and_reduce_metric(
+        entry_crps / pred_std,
+        mask=mask,
+        average_grid=average_grid,
+        sum_vars=sum_vars,
+    )
+
+
+def ensemble_spread(pred, mask=None, average_grid=True, sum_vars=False):
+    """
+    Ensemble variance (unbiased, over members in dim 1), averaged as
+    requested. sqrt of the grid mean is the spread to compare to the RMSE of
+    the ensemble mean (times sqrt((M+1)/M) for a finite ensemble).
+
+    pred: (B, M, ..., N, d_state)
+    Returns: (B, ..., d_state) for the default reductions
+    """
+    return mask_and_reduce_metric(
+        torch.var(pred, dim=1, unbiased=True),
+        mask=mask,
+        average_grid=average_grid,
+        sum_vars=sum_vars,
+    )
+
+
+def sorted_mse(pred, target, mask=None):
+    """
+    MSE between the sorted values over the grid, i.e. the squared
+    2-Wasserstein distance between the spatial distributions of prediction
+    and target. Penalizes mismatching quantiles (e.g. missing tails) without
+    regard to where in the domain the values are located. Never larger than
+    the MSE.
+
+    (...,) is any number of batch dimensions, potentially different
+        but broadcastable
+    pred: (..., N, d_state), prediction
+    target: (..., N, d_state), target
+    mask: (N,), boolean mask describing which grid nodes to use
+
+    Returns:
+    metric_val: (..., d_state)
+    """
+    if mask is not None:
+        pred = pred[..., mask, :]
+        target = target[..., mask, :]
+
+    # Sort in full precision, bf16 would collapse neighbouring quantiles
+    pred_sorted = torch.sort(pred.float(), dim=-2).values
+    target_sorted = torch.sort(target.float(), dim=-2).values
+    return torch.mean((pred_sorted - target_sorted) ** 2, dim=-2)
+
+
 DEFINED_METRICS = {
     "mse": mse,
     "mae": mae,
@@ -250,4 +409,7 @@ DEFINED_METRICS = {
     "wmae": wmae,
     "nll": nll,
     "crps_gauss": crps_gauss,
+    "crps_quantile": crps_quantile,
+    "fair_crps": fair_crps,
+    "gated_mse": gated_mse,
 }

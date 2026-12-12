@@ -1082,6 +1082,35 @@ class WeatherDataset(torch.utils.data.Dataset):
         return da
 
 
+class StrideSubsetWrapper(torch.utils.data.Dataset):
+    """
+    Keep every stride-th sample of a dataset (e.g. every n-th forecast start
+    time for evaluation), exposing the datastores of the wrapped dataset.
+
+    Args:
+        dataset: The base dataset to wrap
+        stride: Keep samples offset, offset + stride, offset + 2*stride, ...
+        offset: Index of the first sample kept
+    """
+
+    def __init__(self, dataset, stride, offset=0):
+        assert stride >= 1, "stride must be >= 1"
+        assert 0 <= offset < len(dataset), "offset out of range"
+        self.dataset = dataset
+        self.stride = stride
+        self.offset = offset
+        self.datastore = dataset.datastore
+        self.datastore_boundary = dataset.datastore_boundary
+
+    def __len__(self):
+        return (len(self.dataset) - self.offset - 1) // self.stride + 1
+
+    def __getitem__(self, idx):
+        if not 0 <= idx < len(self):
+            raise IndexError(f"Index {idx} out of range")
+        return self.dataset[self.offset + idx * self.stride]
+
+
 class EvalSubsetWrapper(torch.utils.data.Dataset):
     """
     A PyTorch Dataset wrapper that selects only samples with specific
@@ -1336,6 +1365,8 @@ class WeatherDataModule(pl.LightningDataModule):
         num_workers=16,
         eval_split="test",
         eval_init_times=[],
+        eval_start_stride=1,
+        eval_start_offset=0,
         dynamic_time_deltas=False,
         excluded_intervals=None,
         graph_names: Union[Dict[str, str], None] = None,
@@ -1361,6 +1392,8 @@ class WeatherDataModule(pl.LightningDataModule):
         self.test_dataset = None
         self.eval_split = eval_split
         self.eval_init_times = eval_init_times
+        self.eval_start_stride = int(eval_start_stride)
+        self.eval_start_offset = int(eval_start_offset)
         self.dynamic_time_deltas = dynamic_time_deltas
         self.graph_names = graph_names
         self.graph_device = graph_device
@@ -1503,12 +1536,14 @@ class WeatherDataModule(pl.LightningDataModule):
                 graph_names=(
                     None if self.graph_names is None else self.graph_names[:1]
                 ),
+                stride=True,
             )
 
-    def _make_eval_dataset(self, split, graph_names):
+    def _make_eval_dataset(self, split, graph_names, stride=False):
         """
         Evaluation dataset of the given split: one per domain (with its graph),
-        concatenated if there are several.
+        concatenated if there are several. With `stride`, only every
+        eval_start_stride-th forecast start (from eval_start_offset) is used.
         """
         datasets = []
         for graph_name in graph_names if graph_names is not None else [None]:
@@ -1528,6 +1563,10 @@ class WeatherDataModule(pl.LightningDataModule):
             )
             if self.eval_init_times:
                 dataset = EvalSubsetWrapper(dataset, self.eval_init_times)
+            if stride and (self.eval_start_stride > 1 or self.eval_start_offset > 0):
+                dataset = StrideSubsetWrapper(
+                    dataset, self.eval_start_stride, self.eval_start_offset
+                )
             if graph_name is not None:
                 dataset = WeatherDatasetWithGraph(
                     dataset,

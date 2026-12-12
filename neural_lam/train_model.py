@@ -1,6 +1,10 @@
 # Standard library
+import faulthandler
 import json
+import os
 import random
+import signal
+import sys
 import time
 from argparse import ArgumentParser
 from pathlib import Path
@@ -26,6 +30,8 @@ MODELS = {
     "hi_lam": HiLAM,
     "hi_lam_parallel": HiLAMParallel,
 }
+
+_FINISHED_OK = False
 
 
 def check_domains_compatible(datastores, datastores_boundary, graph_names):
@@ -79,6 +85,13 @@ def check_domains_compatible(datastores, datastores_boundary, graph_names):
 @logger.catch
 def main(input_args=None):
     """Main function for training and evaluating models."""
+    # `scancel -s USR1 <jobid>` dumps all thread stacks into the job log
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
+    # Default loguru to INFO if not specified, but we'll re-configure after parsing args
+    import sys
+    logger.remove()
+    logger.add(sys.stderr, level="INFO")
+
     parser = ArgumentParser(
         description="Train or evaluate NeurWP models for LAM"
     )
@@ -209,6 +222,13 @@ def main(input_args=None):
         "(default: False (no))",
     )
     parser.add_argument(
+        "--num_quantiles",
+        type=int,
+        default=0,
+        help="Number of quantiles to predict per output dimension. "
+        "If >0, models will output these quantiles. (default: 0)",
+    )
+    parser.add_argument(
         "--shared_grid_embedder",
         action="store_true",  # Default to separate embedders
         help="If the same embedder MLP should be used for interior and boundary"
@@ -253,6 +273,30 @@ def main(input_args=None):
         help="Minimum learning rate for cosine annealing (default: 1e-4)",
     )
     parser.add_argument(
+        "--ensemble_size",
+        type=int,
+        default=1,
+        help="Number of ensemble members unrolled per sample in training and "
+        "validation, use with --loss fair_crps and --noise_dim > 0. "
+        "Evaluation always produces one member, select it with --seed "
+        "(default: 1)",
+    )
+    parser.add_argument(
+        "--noise_dim",
+        type=int,
+        default=0,
+        help="Dimension of the Gaussian noise vector added to each mesh node "
+        "of the levels in --noise_levels at every step, making the model "
+        "stochastic (hierarchical models only, default: 0 (deterministic))",
+    )
+    parser.add_argument(
+        "--noise_levels",
+        nargs="+",
+        type=int,
+        default=[1, 2],
+        help="Mesh levels (0 = finest) that receive noise (default: 1 2)",
+    )
+    parser.add_argument(
         "--val_interval",
         type=int,
         default=1,
@@ -295,6 +339,21 @@ def main(input_args=None):
         "forecasts should be started from (default: 0, 12)",
     )
     parser.add_argument(
+        "--eval_start_stride",
+        type=int,
+        default=1,
+        help="Evaluate only every n-th forecast start time of the eval split, "
+        "e.g. 18 for 3 h apart with 10 min steps (default: 1 (all))",
+    )
+    parser.add_argument(
+        "--eval_start_offset",
+        type=int,
+        default=0,
+        help="Index of the first forecast start time of the eval split kept "
+        "with --eval_start_stride, e.g. to align starts to full hours "
+        "(default: 0)",
+    )
+    parser.add_argument(
         "--save_eval_to_zarr_path",
         type=str,
         help="Save evaluation results to zarr dataset at given path ",
@@ -308,6 +367,13 @@ def main(input_args=None):
     )
 
     # Logger Settings
+    parser.add_argument(
+        "--log_level",
+        type=str,
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        help="Logging level for loguru (default: INFO)",
+    )
     parser.add_argument(
         "--logger",
         type=str,
@@ -387,6 +453,11 @@ def main(input_args=None):
         "(default: 1)",
     )
     args = parser.parse_args(input_args)
+
+    # Re-configure loguru with desired level
+    logger.remove()
+    logger.add(sys.stderr, level=args.log_level)
+
     args.var_leads_metrics_watch = {
         int(k): v for k, v in json.loads(args.var_leads_metrics_watch).items()
     }
@@ -409,6 +480,19 @@ def main(input_args=None):
     assert (
         args.load or not args.restore_opt
     ), "Can not restore opt state when not loading a checkpoint"
+    assert args.ensemble_size >= 1, "ensemble_size must be >= 1"
+    if args.ensemble_size > 1:
+        assert args.noise_dim > 0, (
+            "ensemble_size > 1 requires noise_dim > 0, otherwise all "
+            "members are identical"
+        )
+        assert args.loss == "fair_crps", (
+            "ensemble_size > 1 is only meaningful with --loss fair_crps"
+        )
+    if args.noise_dim > 0:
+        assert args.model in ("hi_lam", "hi_lam_parallel"), (
+            "noise_dim > 0 is only implemented for hierarchical models"
+        )
 
     # Get an (actual) random run id as a unique identifier
     random_run_id = random.randint(0, 9999)
@@ -456,6 +540,8 @@ def main(input_args=None):
         # Make sure that dataset provided for eval contains correct split
         eval_split=args.eval if args.eval is not None else "test",
         eval_init_times=args.eval_init_times,
+        eval_start_stride=args.eval_start_stride,
+        eval_start_offset=args.eval_start_offset,
         dynamic_time_deltas=args.dynamic_time_deltas,
         excluded_intervals=configs[0].training.excluded_intervals,
         graph_names=graph_names,
@@ -585,6 +671,17 @@ def main(input_args=None):
         ckpt_for_fit = args.load if args.restore_opt else None
         trainer.fit(model=model, datamodule=data_module, ckpt_path=ckpt_for_fit, weights_only=False)
 
+    global _FINISHED_OK
+    _FINISHED_OK = True
+
 
 if __name__ == "__main__":
     main()
+    if _FINISHED_OK:
+        # Jobs hung for hours in interpreter shutdown hooks after finishing
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+    # logger.catch swallows exceptions, so report failure through the exit
+    # code for Slurm afterok dependencies
+    sys.exit(1)

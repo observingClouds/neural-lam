@@ -151,6 +151,54 @@ class BaseGraphModel(ARModel):
         # Compute indices and define clamping functions
         self.prepare_clamping_params(config, datastore)
 
+        # Identify gated features and define gate projection
+        gated_feature_names = config.training.output_clamping.gated_features
+        state_feature_names = datastore.get_vars_names(category="state")
+        gated_indices = [
+            state_feature_names.index(name)
+            for name in gated_feature_names
+            if name in state_feature_names
+        ]
+        self.register_buffer(
+            "gated_indices",
+            torch.tensor(gated_indices, dtype=torch.long),
+            persistent=False,
+        )
+
+        manual_thresholds_dict = (
+            config.training.output_clamping.gate_thresholds
+        )
+        gate_thresholds = []
+        for idx in gated_indices:
+            name = state_feature_names[idx]
+            if name in manual_thresholds_dict:
+                phys_threshold = manual_thresholds_dict[name]
+                standardized_threshold = (
+                    phys_threshold - self.state_mean[idx]
+                ) / self.state_std[idx]
+                gate_thresholds.append(standardized_threshold)
+            else:
+                # Default is physical zero
+                gate_thresholds.append(
+                    -self.state_mean[idx] / self.state_std[idx]
+                )
+
+        self.register_buffer(
+            "gate_thresholds",
+            torch.tensor(gate_thresholds, dtype=torch.float32),
+            persistent=False,
+        )
+
+        if len(gated_indices) > 0:
+            self.gate_map = utils.make_mlp(
+                [hidden_dim_grid]
+                + [hidden_dim_grid] * args.hidden_layers
+                + [len(gated_indices)],
+                layer_norm=False,
+            )
+        else:
+            self.gate_map = None
+
     @property
     def num_mesh_nodes(self):
         """
@@ -544,6 +592,26 @@ class BaseGraphModel(ARModel):
             # linter for some reason does not think softplus is callable
             # pylint: disable-next=not-callable
             pred_std = torch.nn.functional.softplus(pred_std_raw)
+        elif self.num_quantiles > 0:
+            # Net output is (B, num_interior_nodes, num_quantiles * d_f)
+            # Treat the net_output as (B, num_interior_nodes, d_f, n_q)
+            pred_quantiles = net_output.view(
+                batch_size, -1, self.num_quantiles
+            )  # (B*N, d_f, n_q)
+            pred_quantiles = pred_quantiles.view(
+                batch_size, -1, pred_quantiles.shape[1], self.num_quantiles
+            )  # (B, N, d_f, n_q)
+
+            # Use median as point prediction
+            mid_idx = self.num_quantiles // 2
+            if self.num_quantiles % 2 == 1:
+                pred_delta_mean = pred_quantiles[:, :, :, mid_idx]
+            else:
+                pred_delta_mean = (
+                    pred_quantiles[:, :, :, mid_idx - 1]
+                    + pred_quantiles[:, :, :, mid_idx]
+                ) / 2
+            pred_std = pred_quantiles  # (B, N, d_f, n_q)
         else:
             pred_delta_mean = net_output
             pred_std = None
@@ -551,8 +619,71 @@ class BaseGraphModel(ARModel):
         # Rescale with one-step difference statistics
         rescaled_delta_mean = pred_delta_mean * self.diff_std + self.diff_mean
 
+        if self.gate_map is not None:
+            # Predict gate logits
+            gate_logits = self.gate_map(grid_rep)  # (B, N, num_gated)
+            gate_probs = torch.sigmoid(gate_logits)
+
+            # Apply gate to rescaled deltas
+            # Note: rescaled_delta_mean is (B, N, d_f)
+            # gate_probs is (B, N, num_gated)
+            # Thresholding logic: (1-gate)*threshold + gate*intensity
+            # This ensures that when gate is 0, we predict the threshold.
+            rescaled_delta_mean[:, :, self.gated_indices] = (
+                (1.0 - gate_probs) * self.gate_thresholds
+                + gate_probs * rescaled_delta_mean[:, :, self.gated_indices]
+            )
+
+            # We also need to return the gate probabilities (or logits) for loss
+            # But predict_step only returns (new_state, pred_std)
+            # We can pack gate_probs into pred_std if it's otherwise None,
+            # but pred_std is used for uncertainty.
+            # A better way might be to attach it to the model or return it.
+            # Given ARModel.unroll_prediction, we should probably return it.
+            # Let's see how unroll_prediction handles pred_std.
+            gate_info = gate_logits
+        else:
+            gate_info = None
+
         # Clamp values to valid range (also add the delta to the previous state)
         new_state = self.get_clamped_new_state(rescaled_delta_mean, prev_state)
+
+        if gate_info is not None:
+            if pred_std is None:
+                pred_std = gate_info
+            elif isinstance(pred_std, torch.Tensor):
+                # Check if it has the same shape as gate_info (except last dim)
+                # This is a bit hacky, but we need to return both.
+                # If pred_std is (B, N, d_f), and gate_info is (B, N, num_gated)
+                # we could concatenate them or return a tuple/dict.
+                # But unroll_prediction expects a tensor that it can stack.
+                # Actually, unroll_prediction in ARModel stacks them:
+                # pred_std_list.append(step_pred_std)
+                # return ..., torch.stack(pred_std_list, dim=1)
+                # So it MUST be a tensor.
+
+                if pred_std.dim() == 4:  # (B, N, d_f, n_q)
+                    # For quantiles, gate_info (B, N, num_gated) needs to be
+                    # expanded to (B, N, num_gated, n_q) or similar
+                    # BCE loss in ARModel expects (..., num_gated).
+                    # We can't easily concatenate across different dimensions.
+                    # For now, we append it as a new "quantile-like" dimension
+                    # but only if n_q=1 or we just expand it.
+                    # To keep it simple and compatible with ARModel extraction:
+                    # we expand gate_info to (B, N, num_gated, 1) and pad with
+                    # zeros to match n_q, then concatenate on d_f dim? No.
+                    
+                    # Better: concatenate on d_f dimension, with n_q = 1 for gate
+                    # but we need n_q to match.
+                    gate_info_unsqueezed = gate_info.unsqueeze(-1) # (B, N, num_gated, 1)
+                    gate_info_expanded = gate_info_unsqueezed.expand(
+                        -1, -1, -1, self.num_quantiles
+                    )
+                    pred_std = torch.cat([pred_std, gate_info_expanded], dim=-2)
+                else:
+                    # If we have both, we concatenate them along the last dimension.
+                    # We'll need to handle this in training_step.
+                    pred_std = torch.cat([pred_std, gate_info], dim=-1)
 
         return new_state, pred_std
 

@@ -47,6 +47,9 @@ class DatastoreSelection:
     config_path: str
     ds_path: Union[str, None] = None
     overload_stats_path: Union[str, None] = None
+    # State features to give to the model as forcing (from the dataset)
+    # instead of predicting them, only supported for the interior datastore
+    state_to_forcing: List[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -89,6 +92,28 @@ class OutputClamping:
 
     lower: Dict[str, float] = dataclasses.field(default_factory=dict)
     upper: Dict[str, float] = dataclasses.field(default_factory=dict)
+    gated_features: List[str] = dataclasses.field(default_factory=list)
+    gate_thresholds: Dict[str, float] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class QuantileMatching:
+    """
+    Configuration for an additional loss term that matches the spatial
+    distribution (quantiles over the grid) of the predicted state features to
+    that of the target, see `metrics.sorted_mse`. The term is added to the main
+    loss for every prediction step. With the `wmse` loss the term is scaled
+    like the wmse term of the same feature, so that a weight of 1 makes it
+    comparable to that feature's own loss term.
+
+    Attributes
+    ----------
+    weights : Dict[str, float]
+        Weight of the quantile matching term for each state feature it should
+        be applied to. State features not listed get no quantile matching term.
+    """
+
+    weights: Dict[str, float] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -111,6 +136,9 @@ class TrainingConfig:
 
     output_clamping: OutputClamping = dataclasses.field(
         default_factory=OutputClamping
+    )
+    quantile_matching: QuantileMatching = dataclasses.field(
+        default_factory=QuantileMatching
     )
     # List of pairs of timestamps as strings
     excluded_intervals: List[List[str]] = dataclasses.field(
@@ -216,7 +244,16 @@ def load_config_and_datastores(
         config_path=datastore_config_path,
         overload_stats_path=overload_stats_path,
         ds_path=datastore_ds_path,
+        state_to_forcing=config.datastore.state_to_forcing,
     )
+
+    if (
+        config.datastore_boundary is not None
+        and config.datastore_boundary.state_to_forcing
+    ):
+        raise InvalidConfigError(
+            "state_to_forcing is only supported for the interior datastore"
+        )
 
     if config.datastore_boundary is not None:
         datastore_boundary_config_path = (
