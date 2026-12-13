@@ -227,6 +227,7 @@ class BaseGraphModel(ARModel):
                 "hierarchical",
                 "boundary_static_features",
                 "interior_static_features",
+                "interior_lonlat",
             ]
         }
         self.current_graph["hierarchical"] = graph["hierarchical"]
@@ -249,6 +250,7 @@ class BaseGraphModel(ARModel):
             ].to(device)
         else:
             self.current_interior_static_features = None
+        self.current_interior_lonlat = graph.get("interior_lonlat")
 
     def prepare_clamping_params(
         self, config: NeuralLAMConfig, datastore: BaseDatastore

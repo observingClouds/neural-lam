@@ -1261,6 +1261,12 @@ class WeatherDatasetWithGraph(torch.utils.data.Dataset):
             self.graph_payload["interior_static_features"] = torch.tensor(
                 da_interior_static_features.values, dtype=torch.float32
             ).to(device=self.device)
+        # Cell coordinates of the interior, for losses on coarse-grained
+        # fields (tiles of the domain of this dataset)
+        self.graph_payload["interior_lonlat"] = torch.tensor(
+            self.datastore.get_xy(category="state", stacked=True),
+            dtype=torch.float64,
+        ).to(device=self.device)
 
     def __len__(self):
         return len(self.weather_dataset)

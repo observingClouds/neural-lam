@@ -297,6 +297,31 @@ def main(input_args=None):
         help="Mesh levels (0 = finest) that receive noise (default: 1 2)",
     )
     parser.add_argument(
+        "--crps_tile_km",
+        nargs="*",
+        type=float,
+        default=[],
+        help="Add a fair CRPS term on tile means over square tiles of these "
+        "sizes (km) to the loss in training and validation, so that "
+        "spatially uncorrelated spread is not rewarded "
+        "(--loss fair_crps only, default: none)",
+    )
+    parser.add_argument(
+        "--crps_cell_weight",
+        type=float,
+        default=1.0,
+        help="Weight of the grid-cell term of the loss in training and "
+        "validation, relative to the --crps_tile_km terms (default: 1)",
+    )
+    parser.add_argument(
+        "--crps_tile_weights",
+        nargs="*",
+        type=float,
+        default=None,
+        help="Weight of each --crps_tile_km term relative to the grid-cell "
+        "term (default: 1 for every size)",
+    )
+    parser.add_argument(
         "--val_interval",
         type=int,
         default=1,
@@ -488,6 +513,13 @@ def main(input_args=None):
         )
         assert args.loss == "fair_crps", (
             "ensemble_size > 1 is only meaningful with --loss fair_crps"
+        )
+    if args.crps_tile_km:
+        assert args.loss == "fair_crps", "--crps_tile_km needs --loss fair_crps"
+        assert args.crps_tile_weights is None or len(
+            args.crps_tile_weights
+        ) == len(args.crps_tile_km), (
+            "--crps_tile_weights needs one weight per --crps_tile_km"
         )
     if args.noise_dim > 0:
         assert args.model in ("hi_lam", "hi_lam_parallel"), (

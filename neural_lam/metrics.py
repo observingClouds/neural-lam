@@ -358,6 +358,59 @@ def fair_crps(
     )
 
 
+def tile_indices(lonlat, tile_km, offset_frac=0.0, min_fill=0.5):
+    """
+    Assign grid cells to square tiles of side tile_km, for coarse-graining.
+    Uses a local equirectangular projection around the domain centre, which
+    is accurate enough for limited-area domains of a few hundred km.
+
+    lonlat: (N, 2) cell longitudes and latitudes in degrees
+    tile_km: side length of the tiles in km
+    offset_frac: shift of the tile grid, as fraction of tile_km
+    min_fill: tiles with fewer cells than this fraction of the fullest tile
+        (cut by the domain edge) are left out
+
+    Returns:
+    index: (N,) tile index of each cell, -1 for cells in left-out tiles
+    num_tiles: number of kept tiles
+    """
+    lonlat = lonlat.double()
+    lat0 = torch.deg2rad(lonlat[:, 1].mean())
+    km_per_deg = 6371.0 * torch.pi / 180.0
+    x = (lonlat[:, 0] - lonlat[:, 0].min()) * km_per_deg * torch.cos(lat0)
+    y = (lonlat[:, 1] - lonlat[:, 1].min()) * km_per_deg
+    ix = torch.floor(x / tile_km + offset_frac).long()
+    iy = torch.floor(y / tile_km + offset_frac).long()
+    _, index, counts = torch.unique(
+        ix * (int(iy.max()) + 1) + iy, return_inverse=True, return_counts=True
+    )
+    keep = counts >= min_fill * counts.max()
+    new_id = torch.full_like(counts, -1)
+    new_id[keep] = torch.arange(int(keep.sum()), device=counts.device)
+    return new_id[index], int(keep.sum())
+
+
+def coarse_grain(field, index, num_tiles):
+    """
+    Average a field over tiles.
+
+    field: (..., N, d), in any dtype, averaged in float32
+    index: (N,) tile index per cell from tile_indices, -1 = left out
+    num_tiles: number of tiles
+
+    Returns:
+    (..., num_tiles, d)
+    """
+    keep = index >= 0
+    field = field[..., keep, :].float()
+    index = index[keep]
+    summed = torch.zeros(
+        *field.shape[:-2], num_tiles, field.shape[-1], device=field.device
+    ).index_add_(-2, index, field)
+    counts = torch.bincount(index, minlength=num_tiles).to(summed.dtype)
+    return summed / counts[:, None]
+
+
 def ensemble_spread(pred, mask=None, average_grid=True, sum_vars=False):
     """
     Ensemble variance (unbiased, over members in dim 1), averaged as

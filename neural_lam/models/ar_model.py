@@ -184,6 +184,16 @@ class ARModel(pl.LightningModule):
         # Number of members unrolled per sample in training and validation
         # (test always unrolls a single member, chosen by the seed)
         self.ensemble_size = int(getattr(args, "ensemble_size", 1))
+        # Optional fair CRPS terms on tile means (multi-scale CRPS)
+        self.crps_tile_km = list(getattr(args, "crps_tile_km", None) or [])
+        tile_weights = getattr(args, "crps_tile_weights", None)
+        self.crps_tile_weights = (
+            list(tile_weights)
+            if tile_weights
+            else [1.0] * len(self.crps_tile_km)
+        )
+        self.crps_cell_weight = float(getattr(args, "crps_cell_weight", 1.0))
+        self._tile_cache = {}
 
         # Optional quantile matching term added to the loss
         qm_weights = config.training.quantile_matching.weights
@@ -628,6 +638,72 @@ class ARModel(pl.LightningModule):
 
         return prediction, target_states, pred_std, batch_times
 
+    def _tiles(self, num_cells, device):
+        """
+        Tile indices of the cells of the current domain for each size in
+        crps_tile_km, with two tile grids shifted by half a tile against each
+        other. Cached per domain.
+        """
+        lonlat = getattr(self, "current_interior_lonlat", None)
+        if lonlat is None:
+            lonlat = torch.tensor(
+                self._datastore.get_xy(category="state", stacked=True)
+            )
+        if lonlat.shape[0] != num_cells:
+            raise ValueError(
+                f"Got {lonlat.shape[0]} cell coordinates for a prediction "
+                f"on {num_cells} cells"
+            )
+        key = (num_cells, float(lonlat[0, 0]), float(lonlat[-1, 1]))
+        if key not in self._tile_cache:
+            lonlat = lonlat.to(device)
+            self._tile_cache[key] = [
+                [
+                    metrics.tile_indices(lonlat, km, offset_frac=offset)
+                    for offset in (0.0, 0.5)
+                ]
+                for km in self.crps_tile_km
+            ]
+        return self._tile_cache[key]
+
+    def compute_loss(self, prediction, target, pred_std):
+        """
+        Training/validation loss: self.loss (weighted by crps_cell_weight),
+        plus with crps_tile_km the weighted fair CRPS of the tile means for
+        each tile size.
+
+        Returns:
+        loss_val: (B, pred_steps)
+        tile_terms: {tile_km: (B, pred_steps)} unweighted tile terms
+        """
+        loss_val = self.crps_cell_weight * self.loss(
+            prediction, target, pred_std
+        )
+        tile_terms = {}
+        if not self.crps_tile_km:
+            return loss_val, tile_terms
+        tiles = self._tiles(target.shape[-2], target.device)
+        for km, weight, grids in zip(
+            self.crps_tile_km, self.crps_tile_weights, tiles
+        ):
+            term = sum(
+                metrics.fair_crps(
+                    metrics.coarse_grain(prediction, index, num_tiles),
+                    metrics.coarse_grain(target, index, num_tiles),
+                    pred_std,
+                )
+                for index, num_tiles in grids
+            ) / len(grids)
+            tile_terms[km] = term
+            loss_val = loss_val + weight * term
+        return loss_val, tile_terms
+
+    def tile_log_dict(self, tile_terms, prefix):
+        return {
+            f"{prefix}_crps_tile{km:g}km": term.mean()
+            for km, term in tile_terms.items()
+        }
+
     def training_step(self, batch):
         """
         Train on single batch
@@ -636,6 +712,7 @@ class ARModel(pl.LightningModule):
             batch, num_members=self.ensemble_size
         )
 
+        tile_terms = {}
         if hasattr(self, "gated_indices") and self.gated_indices.numel() > 0:
             # Extract gate_logits from pred_std
             # If output_std or quantiles are used, gate_logits was concatenated
@@ -720,7 +797,9 @@ class ARModel(pl.LightningModule):
             loss_val = loss_val + bce_loss_reduced
         else:
             # Compute loss - mean over unrolled times and batch
-            loss_val = self.loss(prediction, target, pred_std)
+            loss_val, tile_terms = self.compute_loss(
+                prediction, target, pred_std
+            )
 
         qm_log_dict = {}
         if self.qm_indices.numel() > 0:
@@ -773,6 +852,7 @@ class ARModel(pl.LightningModule):
             "train_lr": self.trainer.optimizers[0].param_groups[0]["lr"],
             **qm_log_dict,
             **ens_log_dict,
+            **self.tile_log_dict(tile_terms, "train"),
         }
         # feature_names = self._datastore.get_vars_names("state")
         # t2m_feat_idx = feature_names.index("t_2m")
@@ -834,10 +914,8 @@ class ARModel(pl.LightningModule):
             batch, num_members=self.ensemble_size
         )
 
-        loss_val = self.loss(
-            prediction,
-            target,
-            pred_std,
+        loss_val, tile_terms = self.compute_loss(
+            prediction, target, pred_std
         )
 
         # RMSE and spread logs refer to the ensemble mean
@@ -887,6 +965,7 @@ class ARModel(pl.LightningModule):
             "val_lr": self.trainer.optimizers[0].param_groups[0]["lr"],
             **qm_log_dict,
             **ens_log_dict,
+            **self.tile_log_dict(tile_terms, "val"),
         }
         # Use the model's immediate previous state as input to the advection baseline
         # prev_state = batch['init_states'][:, 1, :, 1]  # (B, 2, num_grid_nodes, d_f)
