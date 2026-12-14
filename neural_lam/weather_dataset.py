@@ -15,6 +15,7 @@ from torch.utils.data._utils.collate import default_collate
 # First-party
 from neural_lam.datastore.base import BaseDatastore
 from neural_lam.graph_data import build_graph_sizes, load_graph
+from neural_lam.warp import GridRaster, band_states, boundary_state_columns
 from neural_lam.utils import (
     check_time_overlap,
     crop_time_if_needed,
@@ -1199,6 +1200,189 @@ class EvalSubsetWrapper(torch.utils.data.Dataset):
         return batch
 
 
+def base_weather_dataset(dataset):
+    """The WeatherDataset inside dataset wrappers (subsets, synthetic shift)."""
+    while not isinstance(dataset, WeatherDataset):
+        inner = getattr(dataset, "dataset", None)
+        if inner is None:
+            inner = getattr(dataset, "weather_dataset", None)
+        if inner is None:
+            raise TypeError(f"No WeatherDataset inside {type(dataset)}")
+        dataset = inner
+    return dataset
+
+
+def advection_payload(dataset):
+    """
+    Graph-payload entries for warping fields over interior + boundary band
+    (neural_lam.warp): the boundary cell coordinates ("boundary_lonlat",
+    lon/lat degrees) and, if the windowed boundary forcing holds the band
+    state at t-1 and t (num_past_boundary_steps >= 2, boundary at the
+    interior step length), where those are and how to convert them to the
+    standardization of the interior state ("advect_bnd_cols",
+    "advect_bnd_scale", "advect_bnd_offset"; see
+    warp.boundary_state_columns). Empty without boundary or standardization.
+    """
+    wds = base_weather_dataset(dataset)
+    dsb = wds.datastore_boundary
+    if dsb is None or not wds.standardize:
+        return {}
+    out = {
+        "boundary_lonlat": torch.tensor(
+            dsb.get_xy(category="forcing", stacked=True), dtype=torch.float64
+        )
+    }
+    same_step = (
+        dsb.step_length == wds.datastore.step_length
+        and wds.boundary_subsample_step == wds.interior_subsample_step
+    )
+    if wds.num_past_boundary_steps >= 2 and same_step:
+        state_names = wds.datastore.get_vars_names(category="state")
+        bnd_names = dsb.get_vars_names(category="forcing")
+        cols, scale, offset = boundary_state_columns(
+            state_names,
+            bnd_names,
+            wds.num_past_boundary_steps,
+            wds.num_future_boundary_steps,
+            wds.da_state_mean.sel(state_feature=state_names).values,
+            wds.da_state_std.sel(state_feature=state_names).values,
+            wds.da_boundary_mean.sel(forcing_feature=bnd_names).values,
+            wds.da_boundary_std.sel(forcing_feature=bnd_names).values,
+        )
+        out.update(
+            advect_bnd_cols=cols,
+            advect_bnd_scale=scale,
+            advect_bnd_offset=offset,
+        )
+    return out
+
+
+class SyntheticShiftDataset(torch.utils.data.Dataset):
+    """
+    Synthetic transport task (T0 in docs/l7d23_next_experiments.md of the
+    experiment repository): the targets are the large-scale part of X_t moved
+    by a known displacement, so that they are fully predictable from the
+    inputs and only test whether the model can execute a shift.
+
+    Per sample, a displacement d (km per step) is drawn with a uniform
+    direction and a magnitude uniform in [min_km, max_km]. With S_j the field
+    X_t (interior + boundary band) moved by j * d, low-passed above
+    lowpass_km for j >= 1:
+    - init_states = (S_-1, S_0) (S_0 = X_t; both unfiltered),
+    - target_states[k] = S_(k+1) at the interior,
+    - the state variables in the windowed boundary forcing are replaced by
+      S_j of the matching time, so that the band is consistent with the
+      motion in rollouts (the other boundary variables stay as they are),
+    - two interior forcing channels (d_east, d_north) / 5 km are appended.
+    Departure points beyond the band keep the undisplaced value (the cells
+    near the outer edge of the band at long leads). State variables that are
+    not boundary variables are zero (the mean) in the band.
+
+    seed None draws a new displacement at every call (training); with a seed,
+    the displacement of index idx is fixed, see displacement(idx).
+    """
+
+    def __init__(
+        self, dataset, min_km, max_km, lowpass_km=3.0, seed=None
+    ):
+        super().__init__()
+        assert 0 <= min_km <= max_km, "need 0 <= min_km <= max_km"
+        self.dataset = dataset
+        wds = base_weather_dataset(dataset)
+        self.datastore = wds.datastore
+        self.datastore_boundary = wds.datastore_boundary
+        self.min_km, self.max_km = float(min_km), float(max_km)
+        self.lowpass_km = float(lowpass_km) if lowpass_km else None
+        self.seed = seed
+        payload = advection_payload(dataset)
+        if "advect_bnd_cols" not in payload:
+            raise ValueError(
+                "The synthetic shift needs a boundary datastore at the "
+                "interior step length and num_past_boundary_steps >= 2"
+            )
+        self.cols = payload["advect_bnd_cols"]
+        self.scale = payload["advect_bnd_scale"]
+        self.offset = payload["advect_bnd_offset"]
+        self.window = (
+            wds.num_past_boundary_steps + wds.num_future_boundary_steps + 1
+        )
+        self.num_past = wds.num_past_boundary_steps
+        self.lonlat = np.concatenate(
+            [
+                wds.datastore.get_xy(category="state", stacked=True),
+                payload["boundary_lonlat"].numpy(),
+            ]
+        )
+        self.num_interior = wds.datastore.num_grid_points
+        self._raster = None  # built on first use, in the worker
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def displacement(self, idx):
+        """(d_east, d_north) km per step of sample idx (random if no seed)."""
+        rng = (
+            np.random.default_rng()
+            if self.seed is None
+            else np.random.default_rng([self.seed, idx])
+        )
+        mag = rng.uniform(self.min_km, self.max_km)
+        ang = rng.uniform(0.0, 2 * np.pi)
+        return np.array([mag * np.cos(ang), mag * np.sin(ang)])
+
+    def __getitem__(self, idx):
+        if self._raster is None:
+            self._raster = GridRaster(self.lonlat, self.num_interior)
+        sample = dict(self.dataset[idx])
+        d = torch.tensor(self.displacement(idx), dtype=torch.float32)
+        init = sample["init_states"]  # (2, N, S)
+        bnd = sample["boundary_forcing"].clone()  # (T, Nb, D)
+        n_steps = bnd.shape[0]
+        n = self.num_interior
+        _, band_t = band_states(bnd[:1], self.cols, self.scale, self.offset)
+        full = torch.cat([init[1], band_t[0]])[None]  # (1, N_all, S)
+
+        raster = self._raster
+        r_raw = raster.to_raster(full)
+        r_low = (
+            raster.lowpass(r_raw, self.lowpass_km)
+            if self.lowpass_km
+            else r_raw
+        )
+        n_all = full.shape[1]
+        cache = {0: full[0]}
+
+        def shifted(j):  # S_j at all nodes, (N_all, S)
+            if j not in cache:
+                disp = (j * d).expand(1, n_all, 2)
+                if j >= 1:
+                    cache[j] = raster.warp_raster(r_low, disp)[0][0]
+                else:
+                    cache[j] = raster.warp_raster(r_raw, disp, full)[0][0]
+            return cache[j]
+
+        sample["init_states"] = torch.stack(
+            [shifted(-1)[:n], shifted(0)[:n]]
+        )
+        sample["target_states"] = torch.stack(
+            [shifted(k + 1)[:n] for k in range(n_steps)]
+        )
+        have = self.cols[:, 0] >= 0
+        base = self.cols[have, 1] + 1  # column of window 0
+        scale, offset = self.scale[have], self.offset[have]
+        for k in range(n_steps):
+            for w in range(-self.num_past, self.window - self.num_past):
+                vals = shifted(k + 1 + w)[n:, have]
+                bnd[k][:, base + w] = (vals - offset) / scale
+        sample["boundary_forcing"] = bnd
+        forcing = sample["forcing"]  # (T, N, F)
+        sample["forcing"] = torch.cat(
+            [forcing, (d / 5.0).expand(n_steps, n, 2).to(forcing.dtype)],
+            dim=-1,
+        )
+        return sample
+
+
 class WeatherDatasetWithGraph(torch.utils.data.Dataset):
     """
     Dataset wrapper that pairs weather samples with a static graph.
@@ -1267,6 +1451,14 @@ class WeatherDatasetWithGraph(torch.utils.data.Dataset):
             self.datastore.get_xy(category="state", stacked=True),
             dtype=torch.float64,
         ).to(device=self.device)
+        # Boundary coordinates and band-state columns, for the warp of
+        # advect-then-correct models (--advect)
+        self.graph_payload.update(
+            {
+                key: val.to(device=self.device)
+                for key, val in advection_payload(weather_dataset).items()
+            }
+        )
 
     def __len__(self):
         return len(self.weather_dataset)
@@ -1378,8 +1570,17 @@ class WeatherDataModule(pl.LightningDataModule):
         graph_names: Union[Dict[str, str], None] = None,
         graph_dir: str = None,
         graph_device: str = "cpu",
+        synthetic_shift=None,
+        synthetic_lowpass_km=3.0,
     ):
+        """
+        synthetic_shift: (min_km, max_km) to replace all splits by the
+        synthetic transport task (SyntheticShiftDataset; displacements fixed
+        per sample in val and test), low-passed above synthetic_lowpass_km.
+        """
         super().__init__()
+        self.synthetic_shift = synthetic_shift
+        self.synthetic_lowpass_km = synthetic_lowpass_km
         self._datastores = {k: v for k, v in zip (graph_names, datastores)} if graph_names else {None: datastores[0]}
         self._datastores_boundary = {k: v for k, v in zip (graph_names, datastores_boundary)} if graph_names else {None: datastores_boundary[0]}
         self.num_past_forcing_steps = num_past_forcing_steps
@@ -1433,7 +1634,23 @@ class WeatherDataModule(pl.LightningDataModule):
         else:
             self.excluded_intervals = []
 
+    def _synthetic(self, dataset, seed):
+        """Wrap in SyntheticShiftDataset if synthetic_shift is set."""
+        if self.synthetic_shift is None:
+            return dataset
+        return SyntheticShiftDataset(
+            dataset,
+            *self.synthetic_shift,
+            lowpass_km=self.synthetic_lowpass_km,
+            seed=seed,
+        )
+
     def make_training_dataset(self, time_slice, graph_name=None):
+        return self._synthetic(
+            self._make_training_dataset(time_slice, graph_name), seed=None
+        )
+
+    def _make_training_dataset(self, time_slice, graph_name=None):
         return WeatherDataset(
             datastore=self._datastores[graph_name],
             datastore_boundary=self._datastores_boundary[graph_name],
@@ -1573,6 +1790,7 @@ class WeatherDataModule(pl.LightningDataModule):
                 dataset = StrideSubsetWrapper(
                     dataset, self.eval_start_stride, self.eval_start_offset
                 )
+            dataset = self._synthetic(dataset, seed=0)
             if graph_name is not None:
                 dataset = WeatherDatasetWithGraph(
                     dataset,

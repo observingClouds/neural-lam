@@ -125,6 +125,9 @@ class ARModel(pl.LightningModule):
             + num_forcing_vars
             * (num_past_forcing_steps + num_future_forcing_steps + 1)
         )
+        # Synthetic transport task: displacement as two forcing channels
+        if getattr(args, "synthetic_shift", None) is not None:
+            self.interior_dim += 2
 
         # If datastore_boundary is given, the model is forced from the boundary
         self.boundary_forced = datastore_boundary is not None
@@ -393,7 +396,7 @@ class ARModel(pl.LightningModule):
         return x.unsqueeze(0).expand(batch_size, -1, -1)
 
     def predict_step(
-        self, prev_state, prev_prev_state, forcing, boundary_forcing
+        self, prev_state, prev_prev_state, forcing, boundary_forcing, disp=None
     ):
         """
         Step state one step ahead using prediction model, X_{t-1}, X_t -> X_t+1
@@ -401,8 +404,20 @@ class ARModel(pl.LightningModule):
         prev_prev_state: (B, num_interior_nodes, feature_dim), X_{t-1}
         forcing: (B, num_interior_nodes, forcing_dim)
         boundary_forcing: (B, num_boundary_nodes, boundary_forcing_dim)
+        disp: (B, num_interior_nodes, 2) or None, displacement for models
+            that advect (from rollout_displacement)
         """
         raise NotImplementedError("No prediction step implemented")
+
+    def rollout_displacement(self, init_states, boundary_forcing):
+        """
+        Displacement kept over the whole rollout, (B, num_interior_nodes, 2),
+        or None (the default: none, or estimated at each step).
+        init_states: (B, 2, num_interior_nodes, d_f)
+        boundary_forcing: (B, num_boundary_nodes, d_boundary_f) of the first
+            step, or None
+        """
+        return None
 
     def unroll_prediction(
         self, init_states, forcing, boundary_forcing, num_chunks=1
@@ -426,6 +441,11 @@ class ARModel(pl.LightningModule):
         prediction_list = []
         pred_std_list = []
         pred_steps = forcing.shape[1]
+        disp = self.rollout_displacement(
+            init_states,
+            boundary_forcing[:, 0] if self.boundary_forced else None,
+        )
+        extra = () if disp is None else (disp,)
 
         for i in range(pred_steps):
             forcing_step = forcing[:, i]
@@ -441,6 +461,7 @@ class ARModel(pl.LightningModule):
                 prev_prev_state,
                 forcing_step,
                 boundary_forcing_step,
+                *extra,
             )
             # state: (B, num_interior_nodes, d_f)
             # pred_std: (B, num_interior_nodes, d_f) or None
@@ -481,6 +502,11 @@ class ARModel(pl.LightningModule):
         )
         prev_prev = list(chunk(init_states[:, 0]))
         prev = list(chunk(init_states[:, 1]))
+        disp = self.rollout_displacement(
+            init_states,
+            boundary_forcing[:, 0] if self.boundary_forced else None,
+        )
+        disp = chunk(disp)
         prediction_list = []
         for i in range(forcing.shape[1]):
             forcing_step = chunk(forcing[:, i])
@@ -495,6 +521,7 @@ class ARModel(pl.LightningModule):
                     prev_prev[c],
                     forcing_step[c],
                     boundary_step[c],
+                    *(() if disp[c] is None else (disp[c],)),
                 )
                 if pred_std is not None:
                     raise NotImplementedError(

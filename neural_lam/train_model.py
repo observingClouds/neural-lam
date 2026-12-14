@@ -494,6 +494,43 @@ def main(input_args=None):
         help="Number of future time steps to use as boundary input "
         "(default: 1)",
     )
+    parser.add_argument(
+        "--advect",
+        choices=["none", "fixed", "online"],
+        default="none",
+        help="Advect-then-correct (graph models): warp X_t by a displacement "
+        "estimated by cross-correlation of the two input states over "
+        "interior + boundary band (neural_lam.warp), give the warped state "
+        "and the displacement to the network as inputs, and predict the "
+        "residual to the warped state. fixed: displacement from the initial "
+        "states, kept over the rollout; online: re-estimated at every step "
+        "from the last two states. Needs num_past_boundary_steps >= 2 "
+        "(default: none)",
+    )
+    parser.add_argument(
+        "--advect_vars",
+        nargs="+",
+        default=["qv_2m", "u_10m", "v_10m", "t_2m"],
+        help="State variables correlated for the --advect displacement "
+        "(default: qv_2m u_10m v_10m t_2m)",
+    )
+    parser.add_argument(
+        "--synthetic_shift",
+        nargs=2,
+        type=float,
+        default=None,
+        metavar=("MIN_KM", "MAX_KM"),
+        help="Synthetic transport task (T0): targets are X_t low-passed and "
+        "moved by a displacement of random direction and magnitude in "
+        "[MIN_KM, MAX_KM] per step, given as two forcing channels "
+        "(SyntheticShiftDataset). Applies to all splits",
+    )
+    parser.add_argument(
+        "--synthetic_lowpass_km",
+        type=float,
+        default=3.0,
+        help="Scales kept in the --synthetic_shift targets (default: 3.0)",
+    )
     args = parser.parse_args(input_args)
 
     # Re-configure loguru with desired level
@@ -541,6 +578,16 @@ def main(input_args=None):
     if args.noise_dim > 0:
         assert args.model in ("hi_lam", "hi_lam_parallel"), (
             "noise_dim > 0 is only implemented for hierarchical models"
+        )
+
+    if args.advect != "none" or args.synthetic_shift is not None:
+        assert args.num_past_boundary_steps >= 2, (
+            "--advect and --synthetic_shift need the band state at t-1 and "
+            "t: --num_past_boundary_steps >= 2"
+        )
+    if args.advect != "none":
+        assert args.model in ("graph_lam", "hi_lam", "hi_lam_parallel"), (
+            "--advect is implemented for the graph models"
         )
 
     # Get an (actual) random run id as a unique identifier
@@ -595,6 +642,8 @@ def main(input_args=None):
         excluded_intervals=configs[0].training.excluded_intervals,
         graph_names=graph_names,
         graph_dir=args.graph_dir,
+        synthetic_shift=args.synthetic_shift,
+        synthetic_lowpass_km=args.synthetic_lowpass_km,
     )
 
     # Instantiate model + trainer

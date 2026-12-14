@@ -12,7 +12,11 @@ from ..config import NeuralLAMConfig
 from ..datastore import BaseDatastore
 from ..graph_data import GraphSizes
 from ..interaction_net import InteractionNet
+from ..warp import DisplacementEstimator, GridRaster, band_states
 from .ar_model import ARModel
+
+# Scale of the displacement input channels (km per step)
+ADVECT_DISP_SCALE_KM = 5.0
 
 
 class BaseGraphModel(ARModel):
@@ -45,6 +49,26 @@ class BaseGraphModel(ARModel):
             f"Loaded graph with {self.num_total_grid_nodes + self.num_mesh_nodes} "
             f"nodes ({self.num_total_grid_nodes} grid, {self.num_mesh_nodes} mesh)"
         )
+
+        # Advect-then-correct: the grid input also holds the warped state
+        # W(X_t) and the displacement, and the network predicts the residual
+        # to W(X_t)
+        self.advect = getattr(args, "advect", "none")
+        if self.advect != "none":
+            if not self.boundary_forced:
+                raise ValueError("--advect needs a boundary datastore")
+            state_names = datastore.get_vars_names(category="state")
+            unknown = set(args.advect_vars) - set(state_names)
+            if unknown:
+                raise ValueError(
+                    f"--advect_vars {sorted(unknown)} are not state variables"
+                )
+            self.advect_channels = [
+                state_names.index(v) for v in args.advect_vars
+            ]
+            self.interior_dim += len(state_names) + 2
+        # (GridRaster, DisplacementEstimator) per domain and device
+        self._advect_tools = {}
 
         # Determine grid hidden dim
         if args.hidden_dim_grid is None:
@@ -228,6 +252,7 @@ class BaseGraphModel(ARModel):
                 "boundary_static_features",
                 "interior_static_features",
                 "interior_lonlat",
+                "boundary_lonlat",
             ]
         }
         self.current_graph["hierarchical"] = graph["hierarchical"]
@@ -251,6 +276,97 @@ class BaseGraphModel(ARModel):
         else:
             self.current_interior_static_features = None
         self.current_interior_lonlat = graph.get("interior_lonlat")
+        self.current_boundary_lonlat = graph.get("boundary_lonlat")
+
+    def _advection_tools(self, device):
+        """GridRaster and DisplacementEstimator of the current domain."""
+        lonlat_i = self.current_interior_lonlat
+        lonlat_b = self.current_boundary_lonlat
+        if lonlat_i is None or lonlat_b is None:
+            raise RuntimeError(
+                "--advect needs interior_lonlat and boundary_lonlat in the "
+                "graph payload (WeatherDatasetWithGraph)"
+            )
+        key = (
+            str(device),
+            lonlat_i.shape[0],
+            lonlat_b.shape[0],
+            float(lonlat_i[0, 0]),
+            float(lonlat_b[-1, 1]),
+        )
+        if key not in self._advect_tools:
+            lonlat = torch.cat([lonlat_i, lonlat_b]).cpu().double().numpy()
+            raster = GridRaster(lonlat, lonlat_i.shape[0]).to(device)
+            self._advect_tools[key] = (
+                raster,
+                DisplacementEstimator(raster).to(device),
+            )
+        return self._advect_tools[key]
+
+    def _band_states(self, boundary_forcing):
+        """Band state at t-1 and t, (B, num_boundary_nodes, d_f) each."""
+        graph = self.current_graph
+        if "advect_bnd_cols" not in graph:
+            raise RuntimeError(
+                "--advect needs the band state at t-1 and t in the boundary "
+                "forcing (num_past_boundary_steps >= 2, boundary at the "
+                "interior step length)"
+            )
+        return band_states(
+            boundary_forcing,
+            graph["advect_bnd_cols"],
+            graph["advect_bnd_scale"],
+            graph["advect_bnd_offset"],
+        )
+
+    def estimate_displacement(
+        self, prev_prev_state, prev_state, boundary_forcing
+    ):
+        """
+        Displacement per step (B, num_interior_nodes, 2) km from X_{t-1} and
+        X_t over interior + band, without gradient (neural_lam.warp).
+        boundary_forcing: the step's windowed boundary forcing, before the
+        time-delta encoding.
+        """
+        raster, estimator = self._advection_tools(prev_state.device)
+        band_prev, band_cur = self._band_states(boundary_forcing)
+        with torch.autocast(prev_state.device.type, enabled=False):
+            return estimator(
+                torch.cat([prev_prev_state.float(), band_prev], dim=1),
+                torch.cat([prev_state.float(), band_cur], dim=1),
+                channels=self.advect_channels,
+            )
+
+    def rollout_displacement(self, init_states, boundary_forcing):
+        """With --advect fixed: the displacement of the initial states."""
+        if self.advect != "fixed":
+            return None
+        return self.estimate_displacement(
+            init_states[:, 0], init_states[:, 1], boundary_forcing
+        )
+
+    def advect_state(
+        self, prev_state, prev_prev_state, boundary_forcing, disp=None
+    ):
+        """
+        W(X_t): X_t (interior + band at t) moved by the displacement (estimated
+        from X_{t-1}, X_t if disp is None). State variables that are not
+        boundary variables are not moved. Differentiable in prev_state.
+        Returns (warped (B, num_interior_nodes, d_f), disp).
+        """
+        if disp is None:
+            disp = self.estimate_displacement(
+                prev_prev_state, prev_state, boundary_forcing
+            )
+        raster, _ = self._advection_tools(prev_state.device)
+        _, band_cur = self._band_states(boundary_forcing)
+        with torch.autocast(prev_state.device.type, enabled=False):
+            warped = raster.warp(
+                torch.cat([prev_state.float(), band_cur], dim=1), disp
+            )
+        have = self.current_graph["advect_bnd_cols"][:, 0] >= 0
+        warped = torch.where(have, warped, prev_state.float())
+        return warped.to(prev_state.dtype), disp.to(prev_state.dtype)
 
     def prepare_clamping_params(
         self, config: NeuralLAMConfig, datastore: BaseDatastore
@@ -463,7 +579,7 @@ class BaseGraphModel(ARModel):
         raise NotImplementedError("process_step not implemented")
 
     def predict_step(
-        self, prev_state, prev_prev_state, forcing, boundary_forcing
+        self, prev_state, prev_prev_state, forcing, boundary_forcing, disp=None
     ):
         """
         Step state one step ahead using prediction model, X_{t-1}, X_t -> X_t+1
@@ -471,6 +587,11 @@ class BaseGraphModel(ARModel):
         prev_prev_state: (B, num_interior_nodes, feature_dim), X_{t-1}
         forcing: (B, num_interior_nodes, forcing_dim)
         boundary_forcing: (B, num_boundary_nodes, boundary_forcing_dim)
+        disp: (B, num_interior_nodes, 2) km, displacement for --advect fixed
+            (estimated here if None)
+
+        With --advect, X_{t+1} = W(X_t) + delta, with W(X_t) X_t moved by the
+        displacement, and W(X_t) and the displacement are grid inputs.
         """
         if self.current_graph is None:
             raise RuntimeError(
@@ -489,6 +610,16 @@ class BaseGraphModel(ARModel):
             else self.interior_static_features
         )
 
+        # Advect-then-correct: residual to the warped state
+        if self.advect != "none":
+            base_state, disp = self.advect_state(
+                prev_state, prev_prev_state, boundary_forcing, disp
+            )
+            advect_features = (base_state, disp / ADVECT_DISP_SCALE_KM)
+        else:
+            base_state = prev_state
+            advect_features = ()
+
         # Create full interior node features of shape
         # (B, num_interior_nodes, interior_dim)
         interior_features = torch.cat(
@@ -496,6 +627,7 @@ class BaseGraphModel(ARModel):
                 prev_state,
                 prev_prev_state,
                 forcing,
+                *advect_features,
                 self.expand_to_batch(current_interior_static, batch_size),
             ),
             dim=-1,
@@ -648,7 +780,7 @@ class BaseGraphModel(ARModel):
             gate_info = None
 
         # Clamp values to valid range (also add the delta to the previous state)
-        new_state = self.get_clamped_new_state(rescaled_delta_mean, prev_state)
+        new_state = self.get_clamped_new_state(rescaled_delta_mean, base_state)
 
         if gate_info is not None:
             if pred_std is None:
