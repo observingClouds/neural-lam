@@ -549,12 +549,8 @@ def load_graph(
             "mesh_up_features": tuple(mesh_up_features_list),
             "mesh_down_features": tuple(mesh_down_features_list),
         }
-    else:
-        # Extract single mesh level
-        m2m_edge_index = m2m_edge_index[0]
-        m2m_features = m2m_features[0]
-        mesh_static_features_list = mesh_static_features_list[0]
-        mesh_lat_lon = mesh_lat_lon[0]
+    # Non-hierarchical graphs keep one-element tuples here;
+    # GraphEdgesAndFeatures.as_batch_dict picks the single level.
 
     base_kwargs = {
         "hierarchical": hierarchical,
