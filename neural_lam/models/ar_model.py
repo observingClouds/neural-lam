@@ -193,6 +193,13 @@ class ARModel(pl.LightningModule):
             else [1.0] * len(self.crps_tile_km)
         )
         self.crps_cell_weight = float(getattr(args, "crps_cell_weight", 1.0))
+        # Optional penalty on the small-scale amplitude of each member
+        self.small_scale_weight = float(
+            getattr(args, "small_scale_weight", 0.0)
+        )
+        self.small_scale_tiles_km = list(
+            getattr(args, "small_scale_tiles_km", None) or [1.0, 8.0]
+        )
         self._tile_cache = {}
 
         # Optional quantile matching term added to the loss
@@ -638,11 +645,11 @@ class ARModel(pl.LightningModule):
 
         return prediction, target_states, pred_std, batch_times
 
-    def _tiles(self, num_cells, device):
+    def _tiles(self, num_cells, device, km, offset=0.0):
         """
-        Tile indices of the cells of the current domain for each size in
-        crps_tile_km, with two tile grids shifted by half a tile against each
-        other. Cached per domain.
+        Tile indices (index, num_tiles) of the cells of the current domain for
+        tiles of km side length, shifted by offset (fraction of a tile).
+        Cached per domain.
         """
         lonlat = getattr(self, "current_interior_lonlat", None)
         if lonlat is None:
@@ -654,38 +661,43 @@ class ARModel(pl.LightningModule):
                 f"Got {lonlat.shape[0]} cell coordinates for a prediction "
                 f"on {num_cells} cells"
             )
-        key = (num_cells, float(lonlat[0, 0]), float(lonlat[-1, 1]))
+        key = (
+            num_cells,
+            float(lonlat[0, 0]),
+            float(lonlat[-1, 1]),
+            km,
+            offset,
+        )
         if key not in self._tile_cache:
-            lonlat = lonlat.to(device)
-            self._tile_cache[key] = [
-                [
-                    metrics.tile_indices(lonlat, km, offset_frac=offset)
-                    for offset in (0.0, 0.5)
-                ]
-                for km in self.crps_tile_km
-            ]
+            self._tile_cache[key] = metrics.tile_indices(
+                lonlat.to(device), km, offset_frac=offset
+            )
         return self._tile_cache[key]
 
     def compute_loss(self, prediction, target, pred_std):
         """
         Training/validation loss: self.loss (weighted by crps_cell_weight),
-        plus with crps_tile_km the weighted fair CRPS of the tile means for
-        each tile size.
+        plus
+        - with crps_tile_km the weighted fair CRPS of the tile means for each
+          tile size (two tile grids shifted by half a tile),
+        - with small_scale_weight > 0 the weighted small-scale amplitude
+          penalty (metrics.small_scale_amplitude_error).
 
         Returns:
         loss_val: (B, pred_steps)
-        tile_terms: {tile_km: (B, pred_steps)} unweighted tile terms
+        log_terms: {name: tensor} unweighted extra terms and diagnostics, to
+            be averaged for logging
         """
         loss_val = self.crps_cell_weight * self.loss(
             prediction, target, pred_std
         )
-        tile_terms = {}
-        if not self.crps_tile_km:
-            return loss_val, tile_terms
-        tiles = self._tiles(target.shape[-2], target.device)
-        for km, weight, grids in zip(
-            self.crps_tile_km, self.crps_tile_weights, tiles
-        ):
+        log_terms = {}
+        num_cells, device = target.shape[-2], target.device
+        for km, weight in zip(self.crps_tile_km, self.crps_tile_weights):
+            grids = [
+                self._tiles(num_cells, device, km, offset)
+                for offset in (0.0, 0.5)
+            ]
             term = sum(
                 metrics.fair_crps(
                     metrics.coarse_grain(prediction, index, num_tiles),
@@ -694,14 +706,27 @@ class ARModel(pl.LightningModule):
                 )
                 for index, num_tiles in grids
             ) / len(grids)
-            tile_terms[km] = term
+            log_terms[f"crps_tile{km:g}km"] = term
             loss_val = loss_val + weight * term
-        return loss_val, tile_terms
+        if self.small_scale_weight > 0:
+            inner_km, region_km = self.small_scale_tiles_km
+            term, ratio = metrics.small_scale_amplitude_error(
+                prediction,
+                target,
+                pred_std,
+                self._tiles(num_cells, device, inner_km),
+                self._tiles(num_cells, device, region_km),
+            )
+            log_terms["small_scale"] = term
+            for i, v in enumerate(self._datastore.get_vars_names("state")):
+                log_terms[f"small_scale_ratio_{v}"] = ratio[..., i]
+            loss_val = loss_val + self.small_scale_weight * term
+        return loss_val, log_terms
 
-    def tile_log_dict(self, tile_terms, prefix):
+    def tile_log_dict(self, log_terms, prefix):
         return {
-            f"{prefix}_crps_tile{km:g}km": term.mean()
-            for km, term in tile_terms.items()
+            f"{prefix}_{name}": term.mean()
+            for name, term in log_terms.items()
         }
 
     def training_step(self, batch):

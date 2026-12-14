@@ -314,6 +314,23 @@ def main(input_args=None):
         "validation, relative to the --crps_tile_km terms (default: 1)",
     )
     parser.add_argument(
+        "--small_scale_weight",
+        type=float,
+        default=0.0,
+        help="Weight of a penalty on the mismatch between the small-scale "
+        "amplitude of each predicted member and that of the target, in "
+        "training and validation (see --small_scale_tiles_km, default: 0)",
+    )
+    parser.add_argument(
+        "--small_scale_tiles_km",
+        nargs=2,
+        type=float,
+        default=[1.0, 8.0],
+        help="Inner and region tile size (km) for --small_scale_weight: the "
+        "small-scale part is the deviation from the inner tile mean, its "
+        "RMS amplitude is compared per region tile (default: 1 8)",
+    )
+    parser.add_argument(
         "--crps_tile_weights",
         nargs="*",
         type=float,

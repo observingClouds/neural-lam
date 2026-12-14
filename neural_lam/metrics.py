@@ -411,6 +411,55 @@ def coarse_grain(field, index, num_tiles):
     return summed / counts[:, None]
 
 
+def small_scale_amplitude_error(pred, target, pred_std, inner, region):
+    """
+    Mismatch of the small-scale amplitude of each prediction (member) and
+    the target. The small-scale part of a field is its deviation from the
+    mean over the inner tile of each cell; its amplitude is the RMS of that
+    part over each (larger) region tile. Unlike the CRPS, this penalizes too
+    much small-scale variability (e.g. grid-scale noise) as well as too
+    little (blurring), regardless of where within a region it sits.
+
+    pred: (B, M, ..., N, d) ensemble with members in dim 1, or (B, ..., N, d)
+    target: (B, ..., N, d)
+    pred_std: (d,) per-variable std.-dev. used for weighting
+    inner: (index, num_tiles) from tile_indices, e.g. 1 km tiles
+    region: (index, num_tiles) from tile_indices, e.g. 8 km tiles
+
+    Returns:
+    error: (B, ...) mean over members and regions of
+        |amplitude_pred - amplitude_target| / pred_std, summed over d
+    ratio: (d,) mean amplitude of the prediction over that of the target
+        (diagnostic, no gradient)
+    """
+    inner_index, num_inner = inner
+    region_index, num_region = region
+    keep = (inner_index >= 0) & (region_index >= 0)
+
+    def amplitude(field):
+        means = coarse_grain(field, inner_index, num_inner)
+        anomaly = field[..., keep, :].float() - means[..., inner_index[keep], :]
+        variance = coarse_grain(anomaly**2, region_index[keep], num_region)
+        return torch.sqrt(variance + 1e-12)  # (..., num_region, d)
+
+    amp_target = amplitude(target)
+    amp_pred = amplitude(pred)
+    if pred.dim() > target.dim():
+        amp_target_b = amp_target.unsqueeze(1)
+    else:
+        amp_target_b = amp_target
+    error = torch.abs(amp_pred - amp_target_b) / pred_std
+    if pred.dim() > target.dim():
+        error = error.mean(dim=1)
+    error = error.mean(dim=-2).sum(dim=-1)
+    with torch.no_grad():
+        reduce_dims = tuple(range(amp_target.dim() - 1))
+        ratio = amp_pred.mean(dim=tuple(range(amp_pred.dim() - 1))) / (
+            amp_target.mean(dim=reduce_dims)
+        )
+    return error, ratio
+
+
 def ensemble_spread(pred, mask=None, average_grid=True, sum_vars=False):
     """
     Ensemble variance (unbiased, over members in dim 1), averaged as
