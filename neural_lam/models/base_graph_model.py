@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 # Local
-from .. import utils
+from .. import directional, utils
 from ..config import NeuralLAMConfig
 from ..datastore import BaseDatastore
 from ..graph_data import GraphSizes
@@ -70,6 +70,21 @@ class BaseGraphModel(ARModel):
         # (GridRaster, DisplacementEstimator) per domain and device
         self._advect_tools = {}
 
+        # Directional edge features: the edges' projections on the
+        # displacement (--advect or --synthetic_shift), embedded and added to
+        # the edge representations of all edge sets
+        self.directional = bool(getattr(args, "directional", False))
+        if self.directional and (
+            self.advect == "none"
+            and getattr(args, "synthetic_shift", None) is None
+        ):
+            raise ValueError(
+                "--directional needs a displacement: --advect or "
+                "--synthetic_shift"
+            )
+        self._directional_geometry_cache = {}
+        self._dir_feats = None
+
         # Determine grid hidden dim
         if args.hidden_dim_grid is None:
             # Same as hidden_dim
@@ -122,6 +137,14 @@ class BaseGraphModel(ARModel):
         self.m2g_embedder = utils.make_mlp(
             [m2g_dim] + self.grid_mlp_blueprint_end
         )
+        if self.directional:
+            n_dir = directional.NUM_DIRECTIONAL_FEATURES
+            self.g2m_dir_embedder = utils.make_mlp(
+                [n_dir] + self.grid_mlp_blueprint_end
+            )
+            self.m2g_dir_embedder = utils.make_mlp(
+                [n_dir] + self.grid_mlp_blueprint_end
+            )
 
         # GNNs
         # encoder
@@ -253,6 +276,7 @@ class BaseGraphModel(ARModel):
                 "interior_static_features",
                 "interior_lonlat",
                 "boundary_lonlat",
+                "mesh_lonlat",
             ]
         }
         self.current_graph["hierarchical"] = graph["hierarchical"]
@@ -277,6 +301,53 @@ class BaseGraphModel(ARModel):
             self.current_interior_static_features = None
         self.current_interior_lonlat = graph.get("interior_lonlat")
         self.current_boundary_lonlat = graph.get("boundary_lonlat")
+        self.current_mesh_lonlat = graph.get("mesh_lonlat")
+
+    def _directional_geometry(self, device):
+        """Edge vectors of the current graph (neural_lam.directional)."""
+        lonlat_i = self.current_interior_lonlat
+        lonlat_b = self.current_boundary_lonlat
+        lonlat_m = self.current_mesh_lonlat
+        if lonlat_i is None or lonlat_m is None:
+            raise RuntimeError(
+                "--directional needs interior_lonlat and mesh_lonlat in the "
+                "graph payload (WeatherDatasetWithGraph)"
+            )
+        key = (
+            str(device),
+            lonlat_i.shape[0],
+            0 if lonlat_b is None else lonlat_b.shape[0],
+            tuple(m.shape[0] for m in lonlat_m),
+            float(lonlat_i[0, 0]),
+        )
+        if key not in self._directional_geometry_cache:
+            grid_xy, mesh_xy = directional.node_positions_km(
+                lonlat_i.cpu().numpy(),
+                None if lonlat_b is None else lonlat_b.cpu().numpy(),
+                [m.cpu().numpy() for m in lonlat_m],
+            )
+            self._directional_geometry_cache[key] = directional.geometry(
+                grid_xy.to(device),
+                [x.to(device) for x in mesh_xy],
+                lonlat_i.shape[0],
+                self.current_graph,
+                self.hierarchical,
+            )
+        return self._directional_geometry_cache[key]
+
+    def directional_features(self, prev_state, forcing, disp):
+        """
+        Directional edge features of all edge sets (neural_lam.directional),
+        from the displacement: the --advect displacement, or the
+        --synthetic_shift displacement in the last two forcing channels.
+        """
+        if disp is None:
+            disp = forcing[..., -2:].float() * ADVECT_DISP_SCALE_KM
+        geo = self._directional_geometry(prev_state.device)
+        with torch.autocast(prev_state.device.type, enabled=False):
+            return directional.edge_features(
+                disp.float(), geo, self.current_graph, self.hierarchical
+            )
 
     def _advection_tools(self, device):
         """GridRaster and DisplacementEstimator of the current domain."""
@@ -620,6 +691,16 @@ class BaseGraphModel(ARModel):
             base_state = prev_state
             advect_features = ()
 
+        # Directional edge features, used by the edge embeddings below and in
+        # process_step
+        self._dir_feats = (
+            self.directional_features(
+                prev_state, forcing, disp if self.advect != "none" else None
+            )
+            if self.directional
+            else None
+        )
+
         # Create full interior node features of shape
         # (B, num_interior_nodes, interior_dim)
         interior_features = torch.cat(
@@ -682,6 +763,10 @@ class BaseGraphModel(ARModel):
             mesh_emb, batch_size
         )  # (B, num_mesh_nodes, d_h)
         g2m_emb_expanded = self.expand_to_batch(g2m_emb, batch_size)
+        if self.directional:
+            g2m_emb_expanded = g2m_emb_expanded + self.g2m_dir_embedder(
+                self._dir_feats["g2m"]
+            )
 
         # Encode to mesh
         mesh_rep = self.g2m_gnn(
@@ -706,6 +791,10 @@ class BaseGraphModel(ARModel):
 
         # Map back from mesh to grid
         m2g_emb_expanded = self.expand_to_batch(m2g_emb, batch_size)
+        if self.directional:
+            m2g_emb_expanded = m2g_emb_expanded + self.m2g_dir_embedder(
+                self._dir_feats["m2g"]
+            )
         grid_rep = self.m2g_gnn(
             mesh_rep,
             grid_rep,

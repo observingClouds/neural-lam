@@ -1451,6 +1451,14 @@ class WeatherDatasetWithGraph(torch.utils.data.Dataset):
             self.datastore.get_xy(category="state", stacked=True),
             dtype=torch.float64,
         ).to(device=self.device)
+        # Mesh node coordinates per level (lon/lat degrees), for the
+        # directional edge features (--directional)
+        mesh_lat_lon = graph_edges_and_features.mesh_lat_lon
+        if isinstance(mesh_lat_lon, torch.Tensor):
+            mesh_lat_lon = [mesh_lat_lon]
+        self.graph_payload["mesh_lonlat"] = [
+            torch.as_tensor(m, dtype=torch.float64) for m in mesh_lat_lon
+        ]
         # Boundary coordinates and band-state columns, for the warp of
         # advect-then-correct models (--advect)
         self.graph_payload.update(

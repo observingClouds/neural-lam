@@ -526,6 +526,15 @@ def main(input_args=None):
         "(SyntheticShiftDataset). Applies to all splits",
     )
     parser.add_argument(
+        "--directional",
+        action="store_true",
+        help="Directional edge features (graph models): the projection of "
+        "every edge on the displacement per step (along and across, in edge "
+        "lengths, and |d| / edge length), embedded and added to the edge "
+        "representations of all edge sets (neural_lam.directional). The "
+        "displacement is that of --advect, or the --synthetic_shift one",
+    )
+    parser.add_argument(
         "--synthetic_lowpass_km",
         type=float,
         default=3.0,
@@ -588,6 +597,13 @@ def main(input_args=None):
     if args.advect != "none":
         assert args.model in ("graph_lam", "hi_lam", "hi_lam_parallel"), (
             "--advect is implemented for the graph models"
+        )
+    if args.directional:
+        assert args.model in ("graph_lam", "hi_lam", "hi_lam_parallel"), (
+            "--directional is implemented for the graph models"
+        )
+        assert args.advect != "none" or args.synthetic_shift is not None, (
+            "--directional needs a displacement: --advect or --synthetic_shift"
         )
 
     # Get an (actual) random run id as a unique identifier

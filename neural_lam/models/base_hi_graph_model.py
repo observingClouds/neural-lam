@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 # Local
-from .. import utils
+from .. import directional, utils
 from ..config import NeuralLAMConfig
 from ..datastore import BaseDatastore
 from ..graph_data import GraphSizes
@@ -100,6 +100,24 @@ class BaseHiGraphModel(BaseGraphModel):
                 for _ in range(self.graph_sizes.num_levels - 1)
             ]
         )
+
+        # Embedders of the directional edge features (--directional), added
+        # to the static edge embeddings
+        if self.directional:
+            n_dir = directional.NUM_DIRECTIONAL_FEATURES
+            num_levels = self.graph_sizes.num_levels
+
+            def dir_embedders(n):
+                return nn.ModuleList(
+                    [
+                        utils.make_mlp([n_dir] + self.mlp_blueprint_end)
+                        for _ in range(n)
+                    ]
+                )
+
+            self.mesh_same_dir_embedders = dir_embedders(num_levels)
+            self.mesh_up_dir_embedders = dir_embedders(num_levels - 1)
+            self.mesh_down_dir_embedders = dir_embedders(num_levels - 1)
 
         # Instantiate GNNs
         # Init GNNs
@@ -234,6 +252,24 @@ class BaseHiGraphModel(BaseGraphModel):
                 self.mesh_down_embedders, mesh_down_features
             )
         ]
+        if self.directional:
+            feats = self._dir_feats
+
+            def add_dir(reps, embedders, dir_feats):
+                return [
+                    rep + emb(f)
+                    for rep, emb, f in zip(reps, embedders, dir_feats)
+                ]
+
+            mesh_same_rep = add_dir(
+                mesh_same_rep, self.mesh_same_dir_embedders, feats["m2m"]
+            )
+            mesh_up_rep = add_dir(
+                mesh_up_rep, self.mesh_up_dir_embedders, feats["up"]
+            )
+            mesh_down_rep = add_dir(
+                mesh_down_rep, self.mesh_down_dir_embedders, feats["down"]
+            )
 
         # - MESH INIT. -
         # Let level_l go from 1 to L

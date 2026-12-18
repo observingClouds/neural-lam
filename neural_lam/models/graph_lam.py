@@ -5,7 +5,7 @@ from typing import Union
 from torch import nn
 
 # Local
-from .. import utils
+from .. import directional, utils
 from ..config import NeuralLAMConfig
 from ..datastore import BaseDatastore
 from ..graph_data import GraphSizes
@@ -51,6 +51,10 @@ class GraphLAM(BaseGraphModel):
             [mesh_dim] + self.grid_mlp_blueprint_end
         )
         self.m2m_embedder = utils.make_mlp([m2m_dim] + self.mlp_blueprint_end)
+        if self.directional:
+            self.m2m_dir_embedder = utils.make_mlp(
+                [directional.NUM_DIRECTIONAL_FEATURES] + self.mlp_blueprint_end
+            )
 
         # GNNs
         # processor
@@ -116,6 +120,10 @@ class GraphLAM(BaseGraphModel):
         m2m_emb_expanded = self.expand_to_batch(
             m2m_emb, batch_size
         )  # (B, M_mesh, d_h)
+        if self.directional:
+            m2m_emb_expanded = m2m_emb_expanded + self.m2m_dir_embedder(
+                self._dir_feats["m2m"]
+            )
 
         if self.processor_nets is not None:
             for net in self.processor_nets:
