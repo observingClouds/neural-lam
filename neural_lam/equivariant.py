@@ -1,0 +1,358 @@
+"""
+SO(2)-equivariant message passing with scalar and vector channels.
+
+Every node carries invariant scalars ``s`` (..., C) and horizontal vectors ``v``
+(..., Cv, 2), with components (east, north) in the local tangent plane of the graph
+projection. All layers here commute with a rotation of the horizontal plane: rotating
+every input vector (edge vectors, wind, displacement) by the same angle rotates every
+output vector by that angle and leaves every scalar unchanged. Reflections are not
+symmetries (cross products and 90-degree turns are used), which matches the Coriolis
+force.
+
+Vectors are handled as complex numbers (x + iy) stored as real pairs, so that bf16
+autocast works:
+
+* ``cmul``/``cconj``: complex product and conjugate,
+* ``CLinear``: complex linear map over channels (rotation and scaling per pair of
+  channels), equivariant because a complex weight commutes with the rotation e^{ia},
+* invariants: ``a * conj(b)`` for two vectors (dot and cross product), ``|a|^2``.
+
+Two layers:
+
+* ``EquiInteractionNet``: the interaction network of neural-lam with vector channels.
+  The message MLP sees the vectors of both nodes rotated into the frame of the edge
+  (``v * conj(e_hat)``, invariant), so it can use any function of the geometry; its
+  vector output is rotated back with ``e_hat``. Zero-length edges (up/down edges
+  between coincident nodes) have no frame and pass vectors through a gated
+  ``CLinear`` path, which every edge also has.
+* ``TransportBlock``: semi-Lagrangian aggregation on one mesh level. Each node reads
+  K displacements ``D_k`` from its vector channels and averages its neighbours (within
+  a radius) with Gaussian weights centred at the departure point ``x_i - D_k``:
+  ``w_ij ~ exp(-|e_ij - D_k|^2 / 2 sigma_k^2)``, ``e_ij = x_i - x_j``. This is a
+  learnable interpolation at a learned departure point, directly on the mesh, without
+  a raster; it is equivariant because the weights depend only on ``|e - D|``.
+"""
+
+# Standard library
+import math
+from typing import Dict, Tuple
+
+# Third-party
+import numpy as np
+import torch
+import torch_geometric as pyg
+from torch import nn
+
+# Local
+from . import utils
+
+
+def cmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Complex product of (..., 2) real pairs."""
+    return torch.stack(
+        (
+            a[..., 0] * b[..., 0] - a[..., 1] * b[..., 1],
+            a[..., 0] * b[..., 1] + a[..., 1] * b[..., 0],
+        ),
+        dim=-1,
+    )
+
+
+def cconj(a: torch.Tensor) -> torch.Tensor:
+    """Complex conjugate of (..., 2) real pairs."""
+    return torch.stack((a[..., 0], -a[..., 1]), dim=-1)
+
+
+def pair_invariants(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """a * conj(b) per channel, flattened: (..., C, 2) x2 -> (..., 2C) invariants
+    (dot and cross product)."""
+    return cmul(a, cconj(b)).flatten(-2)
+
+
+def sq_norm(a: torch.Tensor) -> torch.Tensor:
+    """|a|^2 per channel: (..., C, 2) -> (..., C)."""
+    return a.pow(2).sum(-1)
+
+
+def scatter_sum(
+    src: torch.Tensor, index: torch.Tensor, num: int, dim: int = 1
+) -> torch.Tensor:
+    """Sum src over index along dim into num slots."""
+    shape = list(src.shape)
+    shape[dim] = num
+    out = torch.zeros(shape, dtype=src.dtype, device=src.device)
+    return out.index_add_(dim, index, src)
+
+
+class CLinear(nn.Module):
+    """Complex linear map over channels, no bias: (..., cin, 2) -> (..., cout, 2)."""
+
+    def __init__(self, cin: int, cout: int, zero_init: bool = False):
+        super().__init__()
+        self.re = nn.Linear(cin, cout, bias=False)
+        self.im = nn.Linear(cin, cout, bias=False)
+        if zero_init:
+            nn.init.zeros_(self.re.weight)
+            nn.init.zeros_(self.im.weight)
+        else:
+            std = 1.0 / math.sqrt(2 * cin)
+            nn.init.normal_(self.re.weight, std=std)
+            nn.init.normal_(self.im.weight, std=std)
+
+    def forward(self, v: torch.Tensor) -> torch.Tensor:
+        x, y = v[..., 0], v[..., 1]
+        return torch.stack(
+            (self.re(x) - self.im(y), self.re(y) + self.im(x)), dim=-1
+        )
+
+
+class VectorNorm(nn.Module):
+    """Scale vectors by the rms norm over channels, with a learned gain per channel
+    (equivariant counterpart of LayerNorm)."""
+
+    def __init__(self, channels: int, eps: float = 1e-6):
+        super().__init__()
+        self.gain = nn.Parameter(torch.ones(channels))
+        self.eps = eps
+
+    def forward(self, v: torch.Tensor) -> torch.Tensor:
+        rms = torch.sqrt(sq_norm(v).mean(-1, keepdim=True) + self.eps)
+        return v / rms[..., None] * self.gain[:, None]
+
+
+def edge_frame(vec_km: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Unit edge vectors (E, 2); zero for zero-length edges."""
+    length = vec_km.norm(dim=-1, keepdim=True)
+    return torch.where(length > eps, vec_km / length.clamp_min(eps), 0.0)
+
+
+def _local_index(edge_index: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Sender and receiver indices relative to their own node sets (as in
+    InteractionNet)."""
+    send = edge_index[0] - edge_index[0].min()
+    rec = edge_index[1] - edge_index[1].min()
+    return send, rec
+
+
+class EquiInteractionNet(nn.Module):
+    """
+    Interaction network on (scalar, vector) node states.
+
+    Message j -> i (e_hat: unit vector of the edge, receiver minus sender):
+        invariants = [edge, s_j, s_i, v_j conj(e_hat), v_i conj(e_hat),
+                      v_i conj(v_j), |v_j|^2, |v_i|^2]
+        m_s = MLP(invariants)
+        m_v = (A(m_s) as complex) * e_hat + sigmoid(g(m_s)) * CLinear(v_j)
+    Update of receiver i, with M_s, M_v the sums over incoming messages:
+        s_i += MLP([s_i, M_s, v_i conj(M_v), |M_v|^2])
+        v_i += sigmoid(h(ds)) * VectorNorm(CLinear(M_v))
+    The edge scalars are updated with m_s (residual), as in InteractionNet.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        vdim: int,
+        hidden_layers: int = 1,
+        update_edges: bool = True,
+        num_rec: int = None,
+    ):
+        super().__init__()
+        self.vdim = vdim
+        self.update_edges = update_edges
+        self.num_rec = num_rec
+        edge_in = 3 * dim + 8 * vdim
+        self.edge_mlp = utils.make_mlp([edge_in] + [dim] * (hidden_layers + 1))
+        self.edge_vec = nn.Linear(dim, 3 * vdim)
+        self.send_vec = CLinear(vdim, vdim)
+        node_in = 2 * dim + 3 * vdim
+        self.node_mlp = utils.make_mlp([node_in] + [dim] * (hidden_layers + 1))
+        self.node_vec = CLinear(vdim, vdim)
+        self.node_gate = nn.Linear(dim, vdim)
+        self.vnorm = VectorNorm(vdim)
+
+    def forward(self, send, rec, edge_rep, edge_index, e_hat):
+        """
+        send, rec: (s (B, N, C), v (B, N, Cv, 2)) of sender and receiver nodes
+        edge_rep: (B, E, C) edge scalars
+        edge_index: (2, E), row 0 sender, row 1 receiver
+        e_hat: (E, 2) unit edge vectors (receiver minus sender), zero if undefined
+        """
+        s_send, v_send = send
+        s_rec, v_rec = rec
+        send_idx, rec_idx = _local_index(edge_index)
+        num_rec = (
+            self.num_rec if self.num_rec is not None else s_rec.shape[1]
+        )
+
+        s_j, v_j = s_send[:, send_idx], v_send[:, send_idx]
+        s_i, v_i = s_rec[:, rec_idx], v_rec[:, rec_idx]
+        e = e_hat.to(v_j.dtype)[None, :, None, :]  # (1, E, 1, 2)
+        e_conj = cconj(e)
+        inv = torch.cat(
+            (
+                edge_rep,
+                s_j,
+                s_i,
+                cmul(v_j, e_conj).flatten(-2),
+                cmul(v_i, e_conj).flatten(-2),
+                pair_invariants(v_i, v_j),
+                sq_norm(v_j),
+                sq_norm(v_i),
+            ),
+            dim=-1,
+        )
+        m_s = self.edge_mlp(inv)  # (B, E, C)
+        a = self.edge_vec(m_s)
+        a_frame = a[..., : 2 * self.vdim].unflatten(-1, (self.vdim, 2))
+        gate = torch.sigmoid(a[..., 2 * self.vdim :])
+        m_v = cmul(a_frame, e) + gate[..., None] * self.send_vec(v_j)
+
+        agg_s = scatter_sum(m_s, rec_idx, num_rec)
+        agg_v = scatter_sum(m_v, rec_idx, num_rec)
+        ds = self.node_mlp(
+            torch.cat(
+                (s_rec, agg_s, pair_invariants(v_rec, agg_v), sq_norm(agg_v)),
+                dim=-1,
+            )
+        )
+        dv = torch.sigmoid(self.node_gate(ds))[..., None] * self.vnorm(
+            self.node_vec(agg_v)
+        )
+        new = (s_rec + ds, v_rec + dv)
+        if self.update_edges:
+            return new, edge_rep + m_s
+        return new
+
+
+def radius_edges(pos_km: np.ndarray, radius_km: float) -> np.ndarray:
+    """All pairs (sender, receiver) within radius_km, self-loops included: (2, E)."""
+    # Third-party
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(pos_km)
+    pairs = tree.query_pairs(radius_km, output_type="ndarray")
+    n = len(pos_km)
+    loops = np.stack([np.arange(n), np.arange(n)], axis=1)
+    pairs = np.concatenate([pairs, pairs[:, ::-1], loops])
+    return pairs.T.copy()
+
+
+class TransportBlock(nn.Module):
+    """
+    Semi-Lagrangian aggregation at learned departure points on one mesh level.
+
+    Node i reads K displacements D_k = disp_scale_km * CLinear(v_i) (km per call),
+    and with e_ij = x_i - x_j (km) takes per head k
+        w_ijk = softmax_j(-|e_ij - D_k|^2 / (2 sigma_k^2)),
+        T_s,k = sum_j w_ijk P_k(s_j),   T_v,k = sum_j w_ijk Q_k(v_j),
+    over neighbours within the radius. sigma_k is learned (initialised to the node
+    spacing). D starts at zero (a plain Gaussian smoother) and must be learned
+    from the vector channels, which carry the displacement input.
+    Update: s_i += MLP([s_i, T_s, v_i conj(T_v), |T_v|^2]),
+            v_i += sigmoid(h(ds)) * VectorNorm(CLinear(T_v)).
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        vdim: int,
+        heads: int,
+        sigma_km: float,
+        disp_scale_km: float,
+        hidden_layers: int = 1,
+        fixed_disp: bool = False,
+    ):
+        super().__init__()
+        if dim % heads or vdim % heads:
+            raise ValueError("dim and vdim must be divisible by the heads")
+        self.heads = heads
+        self.disp_scale_km = disp_scale_km
+        # fixed_disp: the departure displacement is given to forward() (a test
+        # of whether the block can execute a known shift), no learned D
+        self.disp = None if fixed_disp else CLinear(vdim, heads, zero_init=True)
+        self.log_sigma = nn.Parameter(
+            torch.full((heads,), math.log(sigma_km))
+        )
+        self.val = nn.Linear(dim, dim)
+        self.vval = CLinear(vdim, vdim)
+        self.node_mlp = utils.make_mlp(
+            [2 * dim + 3 * vdim] + [dim] * (hidden_layers + 1)
+        )
+        self.node_vec = CLinear(vdim, vdim)
+        self.node_gate = nn.Linear(dim, vdim)
+        self.vnorm = VectorNorm(vdim)
+
+    def displacement_km(self, v: torch.Tensor) -> torch.Tensor:
+        """(B, N, K, 2) departure displacements in km."""
+        return self.disp(v) * self.disp_scale_km
+
+    def forward(self, node, edge_index, evec_km, disp_km=None):
+        """
+        node: (s (B, N, C), v (B, N, Cv, 2))
+        edge_index: (2, E) radius graph of this level, row 0 sender, row 1 receiver
+        evec_km: (E, 2) receiver minus sender, km
+        disp_km: (B, 2) departure displacement for every node and head, km;
+            required with fixed_disp, ignored otherwise
+        """
+        s, v = node
+        B, N, C = s.shape
+        H = self.heads
+        send_idx, rec_idx = edge_index[0], edge_index[1]
+
+        with torch.autocast(device_type=s.device.type, enabled=False):
+            if self.disp is None:
+                if disp_km is None:
+                    raise ValueError("fixed_disp transport needs disp_km")
+                d_e = disp_km.float()[:, None, None, :]  # (B, 1, 1, 2)
+            else:
+                d_e = self.displacement_km(v.float())[:, rec_idx]  # (B, E, H, 2)
+            diff = evec_km[None, :, None, :] - d_e  # (B, E, H, 2)
+            sigma = self.log_sigma.exp()
+            logits = -diff.pow(2).sum(-1) / (2 * sigma**2)  # (B, E, H)
+            w = pyg.utils.softmax(
+                logits.permute(1, 0, 2), rec_idx, num_nodes=N, dim=0
+            ).permute(1, 0, 2)  # (B, E, H)
+
+        vals = self.val(s)[:, send_idx].unflatten(-1, (H, C // H))
+        t_s = scatter_sum(
+            (w[..., None].to(vals.dtype) * vals).flatten(-2), rec_idx, N
+        )
+        vv = self.vval(v)[:, send_idx]  # (B, E, Cv, 2)
+        vv = vv.unflatten(2, (H, -1)) * w[..., None, None].to(vv.dtype)
+        t_v = scatter_sum(vv.flatten(2, 3), rec_idx, N)
+
+        ds = self.node_mlp(
+            torch.cat(
+                (s, t_s, pair_invariants(v, t_v), sq_norm(t_v)), dim=-1
+            )
+        )
+        dv = torch.sigmoid(self.node_gate(ds))[..., None] * self.vnorm(
+            self.node_vec(t_v)
+        )
+        return s + ds, v + dv
+
+
+class TransportGraphs:
+    """Radius graphs of mesh levels, built once per domain and device."""
+
+    def __init__(self):
+        self._cache: Dict[tuple, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def get(self, pos_m: torch.Tensor, radius_km: float, device):
+        key = (
+            str(device),
+            pos_m.shape[0],
+            float(pos_m[0, 0]),
+            float(pos_m[-1, 1]),
+            radius_km,
+        )
+        if key not in self._cache:
+            pos_km = pos_m.detach().double().cpu().numpy() / 1000.0
+            ei = radius_edges(pos_km, radius_km)
+            evec = pos_km[ei[1]] - pos_km[ei[0]]
+            self._cache[key] = (
+                torch.as_tensor(ei, dtype=torch.long, device=device),
+                torch.as_tensor(evec, dtype=torch.float32, device=device),
+            )
+        return self._cache[key]

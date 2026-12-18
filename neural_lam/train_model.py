@@ -20,7 +20,7 @@ from loguru import logger
 # Local
 from . import utils
 from .config import load_config_and_datastores
-from .models import GraphLAM, HiLAM, HiLAMParallel
+from .models import EquiHiLAM, GraphLAM, HiLAM, HiLAMParallel
 from .models.base_graph_model import BaseGraphModel
 from .weather_dataset import WeatherDataModule, WeatherDatasetWithGraph
 from .graph_data import build_graph_sizes, load_graph
@@ -29,6 +29,7 @@ MODELS = {
     "graph_lam": GraphLAM,
     "hi_lam": HiLAM,
     "hi_lam_parallel": HiLAMParallel,
+    "equi_hi_lam": EquiHiLAM,
 }
 
 _FINISHED_OK = False
@@ -531,6 +532,56 @@ def main(input_args=None):
         default=3.0,
         help="Scales kept in the --synthetic_shift targets (default: 3.0)",
     )
+    parser.add_argument(
+        "--equi_vector_dim",
+        type=int,
+        default=64,
+        help="equi_hi_lam: number of vector channels per node (default: 64)",
+    )
+    parser.add_argument(
+        "--equi_vector_pairs",
+        nargs="+",
+        default=["u_10m,v_10m"],
+        help="equi_hi_lam: state variables that form horizontal vectors, as "
+        "'east,north' pairs (default: u_10m,v_10m)",
+    )
+    parser.add_argument(
+        "--equi_transport_levels",
+        nargs="*",
+        type=int,
+        default=[],
+        help="equi_hi_lam: mesh levels with a semi-Lagrangian transport block "
+        "after the up sweep of every processor layer (default: none)",
+    )
+    parser.add_argument(
+        "--equi_transport_sigma_km",
+        nargs="*",
+        type=float,
+        default=[],
+        help="equi_hi_lam: initial kernel width per transport level, km "
+        "(default: 1 km each)",
+    )
+    parser.add_argument(
+        "--equi_transport_radius_km",
+        type=float,
+        default=12.0,
+        help="equi_hi_lam: neighbourhood radius of the transport blocks, km "
+        "(default: 12)",
+    )
+    parser.add_argument(
+        "--equi_transport_heads",
+        type=int,
+        default=4,
+        help="equi_hi_lam: departure points per node in a transport block "
+        "(default: 4)",
+    )
+    parser.add_argument(
+        "--equi_transport_fixed_disp",
+        action="store_true",
+        help="equi_hi_lam with --synthetic_shift: departure displacement of every "
+        "transport block and head fixed to the given shift d, transport only "
+        "after the last processor layer (tests the block, not learning D)",
+    )
     args = parser.parse_args(input_args)
 
     # Re-configure loguru with desired level
@@ -585,8 +636,17 @@ def main(input_args=None):
             "--advect and --synthetic_shift need the band state at t-1 and "
             "t: --num_past_boundary_steps >= 2"
         )
+    if args.equi_transport_sigma_km:
+        assert len(args.equi_transport_sigma_km) == len(
+            args.equi_transport_levels
+        ), "--equi_transport_sigma_km needs one width per transport level"
     if args.advect != "none":
-        assert args.model in ("graph_lam", "hi_lam", "hi_lam_parallel"), (
+        assert args.model in (
+            "graph_lam",
+            "hi_lam",
+            "hi_lam_parallel",
+            "equi_hi_lam",
+        ), (
             "--advect is implemented for the graph models"
         )
 
