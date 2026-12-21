@@ -576,11 +576,19 @@ def main(input_args=None):
         "(default: 4)",
     )
     parser.add_argument(
+        "--equi_no_warp",
+        action="store_true",
+        help="equi_hi_lam with --advect: estimate the displacement but do not "
+        "warp X_t; the displacement is a vector input (and the transport "
+        "displacement with --equi_transport_fixed_disp)",
+    )
+    parser.add_argument(
         "--equi_transport_fixed_disp",
         action="store_true",
-        help="equi_hi_lam with --synthetic_shift: departure displacement of every "
-        "transport block and head fixed to the given shift d, transport only "
-        "after the last processor layer (tests the block, not learning D)",
+        help="equi_hi_lam with --synthetic_shift or --advect: departure "
+        "displacement of every transport block and head fixed to the given "
+        "shift d or to the estimated displacement (averaged onto the mesh "
+        "nodes), transport only after the last processor layer",
     )
     args = parser.parse_args(input_args)
 

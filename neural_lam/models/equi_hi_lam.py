@@ -36,6 +36,7 @@ from ..equivariant import (
     EquiInteractionNet,
     TransportBlock,
     TransportGraphs,
+    mesh_displacements,
     edge_frame,
     sq_norm,
 )
@@ -192,9 +193,16 @@ class EquiHiLAM(BaseHiGraphModel):
         scalar_in = 2 * num_scalar_state + forcing_dim + static_dim
         if self.synthetic:
             num_vec_in += 1
+        # --equi_no_warp: with --advect, estimate the displacement but do not warp:
+        # the displacement is an input (and the transport D), the tendency is
+        # relative to X_t
+        self.no_warp = bool(getattr(args, "equi_no_warp", False))
+        if self.no_warp and self.advect == "none":
+            raise ValueError("--equi_no_warp needs --advect")
         if self.advect != "none":
-            num_vec_in += num_pairs + 1
-            scalar_in += num_scalar_state
+            num_vec_in += 1 if self.no_warp else num_pairs + 1
+            if not self.no_warp:
+                scalar_in += num_scalar_state
         scalar_in += num_vec_in  # |v|^2 of every input vector
         self.forcing_dim = forcing_dim
         bnd_static_dim = self.boundary_static_features.shape[1]
@@ -254,11 +262,14 @@ class EquiHiLAM(BaseHiGraphModel):
             if not 0 <= level < levels:
                 raise ValueError(f"--equi_transport_levels: no level {level}")
         self.transport_radius_km = args.equi_transport_radius_km
-        # --equi_transport_fixed_disp: D = the synthetic displacement d, transport
-        # only after the last processor layer (each block moves its level by d)
+        # --equi_transport_fixed_disp: D = the given displacement (synthetic d, or
+        # the --advect estimate averaged onto the mesh nodes), transport only after
+        # the last processor layer (each block moves its level by D once)
         self.transport_fixed = bool(getattr(args, "equi_transport_fixed_disp", False))
-        if self.transport_fixed and not self.synthetic:
-            raise ValueError("--equi_transport_fixed_disp needs --synthetic_shift")
+        if self.transport_fixed and not (self.synthetic or self.advect != "none"):
+            raise ValueError(
+                "--equi_transport_fixed_disp needs --synthetic_shift or --advect"
+            )
         self._transport_graphs = TransportGraphs()
         self.eq_transport = nn.ModuleList(
             [
@@ -323,12 +334,16 @@ class EquiHiLAM(BaseHiGraphModel):
             is not None
             else self.interior_static_features
         )
-        if self.advect != "none":
+        if self.advect != "none" and not self.no_warp:
             base_state, disp = self.advect_state(
                 prev_state, prev_prev_state, boundary_forcing, disp
             )
         else:
             base_state = prev_state
+            if self.advect != "none" and disp is None:
+                disp = self.estimate_displacement(
+                    prev_prev_state, prev_state, boundary_forcing
+                )
 
         # -- interior inputs --
         vecs = [self._state_vectors(prev_state), self._state_vectors(prev_prev_state)]
@@ -342,9 +357,10 @@ class EquiHiLAM(BaseHiGraphModel):
         else:
             scal.append(forcing)
         if self.advect != "none":
-            scal.append(base_state[..., sidx])
-            vecs.append(self._state_vectors(base_state))
-            vecs.append((disp / ADVECT_DISP_SCALE_KM)[..., None, :])
+            if not self.no_warp:
+                scal.append(base_state[..., sidx])
+                vecs.append(self._state_vectors(base_state))
+            vecs.append((disp / ADVECT_DISP_SCALE_KM)[..., None, :].to(prev_state.dtype))
         vec_i = torch.cat(vecs, dim=-2).to(prev_state.dtype)
         scal.append(self.expand_to_batch(static_i, B))
         scal.append(sq_norm(vec_i))
@@ -432,6 +448,17 @@ class EquiHiLAM(BaseHiGraphModel):
         up_ei = graph["mesh_up_edge_index"]
         down_ei = graph["mesh_down_edge_index"]
 
+        # -- transport displacement on the mesh nodes (--advect) --
+        mesh_disp = None
+        if self.transport_fixed and not self.synthetic:
+            mesh_disp = mesh_displacements(
+                disp.float(),
+                self.num_interior_nodes,
+                graph["g2m_edge_index"],
+                sizes,
+                graph["mesh_up_edge_index"],
+            )
+
         # -- encode --
         mesh[0] = self.eq_g2m(
             grid, mesh[0], g2m_rep, graph["g2m_edge_index"], g2m_e
@@ -476,6 +503,8 @@ class EquiHiLAM(BaseHiGraphModel):
             for lvl in self.transport_levels:
                 if str(lvl) not in self.eq_transport[layer]:
                     continue
+                if self.transport_fixed and mesh_disp is not None:
+                    d_km = mesh_disp[lvl]
                 ei, evec = self._level_transport(lvl, prev_state.device)
                 mesh[lvl] = self.eq_transport[layer][str(lvl)](
                     mesh[lvl], ei, evec, disp_km=d_km

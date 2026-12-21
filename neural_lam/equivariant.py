@@ -292,8 +292,8 @@ class TransportBlock(nn.Module):
         node: (s (B, N, C), v (B, N, Cv, 2))
         edge_index: (2, E) radius graph of this level, row 0 sender, row 1 receiver
         evec_km: (E, 2) receiver minus sender, km
-        disp_km: (B, 2) departure displacement for every node and head, km;
-            required with fixed_disp, ignored otherwise
+        disp_km: (B, 2) or (B, N, 2) departure displacement for every node (or
+            per node) and head, km; required with fixed_disp, ignored otherwise
         """
         s, v = node
         B, N, C = s.shape
@@ -304,7 +304,10 @@ class TransportBlock(nn.Module):
             if self.disp is None:
                 if disp_km is None:
                     raise ValueError("fixed_disp transport needs disp_km")
-                d_e = disp_km.float()[:, None, None, :]  # (B, 1, 1, 2)
+                if disp_km.dim() == 2:
+                    d_e = disp_km.float()[:, None, None, :]  # (B, 1, 1, 2)
+                else:
+                    d_e = disp_km.float()[:, rec_idx, None, :]  # (B, E, 1, 2)
             else:
                 d_e = self.displacement_km(v.float())[:, rec_idx]  # (B, E, H, 2)
             diff = evec_km[None, :, None, :] - d_e  # (B, E, H, 2)
@@ -331,6 +334,30 @@ class TransportBlock(nn.Module):
             self.node_vec(t_v)
         )
         return s + ds, v + dv
+
+
+def mesh_displacements(d_grid, num_interior, g2m_edge_index, mesh_sizes, up_edge_index):
+    """
+    Displacement (km) per mesh node from the field on the interior grid nodes,
+    d_grid (B, num_interior, 2): level 0 the mean over its g2m edges from interior
+    nodes, level l the mean over its up edges from level l - 1. Nodes without such
+    edges take the domain mean. Returns a list of (B, N_l, 2).
+    """
+    fallback = d_grid.mean(dim=1, keepdim=True)
+
+    def mean_at(values, send, rec, n):
+        b, _, c = values.shape
+        tot = values.new_zeros(b, n, c).index_add_(1, rec, values[:, send])
+        cnt = values.new_zeros(n).index_add_(0, rec, values.new_ones(len(rec)))
+        out = tot / cnt.clamp(min=1)[None, :, None]
+        return torch.where(cnt[None, :, None] > 0, out, fallback)
+
+    interior = g2m_edge_index[0] < num_interior
+    send, rec = g2m_edge_index[0, interior], g2m_edge_index[1, interior]
+    out = [mean_at(d_grid, send, rec, mesh_sizes[0])]
+    for lvl, up in enumerate(up_edge_index, start=1):
+        out.append(mean_at(out[-1], up[0], up[1], mesh_sizes[lvl]))
+    return out
 
 
 class TransportGraphs:

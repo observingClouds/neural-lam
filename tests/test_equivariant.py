@@ -10,6 +10,7 @@ from neural_lam.equivariant import (
     EquiInteractionNet,
     TransportBlock,
     edge_frame,
+    mesh_displacements,
     radius_edges,
 )
 
@@ -128,3 +129,31 @@ def test_transport_fixed_disp_equivariant():
     s2, v2 = blk((s, v @ rot.T), ei, evec @ rot.T, disp_km=d @ rot.T)
     assert torch.allclose(s1, s2, atol=1e-4)
     assert torch.allclose(v1 @ rot.T, v2, atol=1e-4)
+
+
+def test_mesh_displacements_and_per_node_disp():
+    """Grid displacement averaged onto mesh levels; per-node D equals uniform D."""
+    # 6 interior + 2 boundary grid nodes -> 3 level-0 nodes -> 2 level-1 nodes
+    g2m = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7], [0, 0, 1, 1, 2, 2, 2, 0]])
+    up = [torch.tensor([[0, 1, 2], [0, 0, 1]])]
+    d = torch.arange(12, dtype=torch.float32).view(1, 6, 2)
+    out = mesh_displacements(d, 6, g2m, [3, 2], up)
+    assert torch.allclose(out[0][0, 0], d[0, :2].mean(0))  # boundary senders ignored
+    assert torch.allclose(out[0][0, 2], d[0, 4:6].mean(0))
+    assert torch.allclose(out[1][0, 0], out[0][0, :2].mean(0))
+    # a level-0 node without interior senders takes the domain mean
+    out = mesh_displacements(d, 6, g2m[:, :4], [3, 2], up)
+    assert torch.allclose(out[0][0, 2], d[0].mean(0))
+
+    torch.manual_seed(0)
+    pos = lattice(8, spacing=1.0)
+    ei = torch.tensor(radius_edges(pos, 3.0), dtype=torch.long)
+    pos = torch.tensor(pos, dtype=torch.float32)
+    evec = pos[ei[1]] - pos[ei[0]]
+    blk = TransportBlock(8, 4, heads=2, sigma_km=0.7, disp_scale_km=5.0,
+                         fixed_disp=True)
+    s, v = torch.randn(1, len(pos), 8), torch.randn(1, len(pos), 4, 2)
+    dd = torch.tensor([[1.5, -0.5]])
+    a = blk((s, v), ei, evec, disp_km=dd)
+    b = blk((s, v), ei, evec, disp_km=dd[:, None].expand(1, len(pos), 2))
+    assert torch.allclose(a[0], b[0]) and torch.allclose(a[1], b[1])
