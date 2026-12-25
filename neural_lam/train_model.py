@@ -576,6 +576,15 @@ def main(input_args=None):
         "(default: 4)",
     )
     parser.add_argument(
+        "--equi_m2g_vectors",
+        choices=["full", "interp"],
+        default="full",
+        help="equi_hi_lam: vector messages of the decoder (m2g). full: edge-frame "
+        "and sender terms, gated and normalised update; interp: a convex "
+        "combination of the mesh vectors (learned weights summing to 1 per "
+        "grid node), linear update, no mesh-scale imprint (default: full)",
+    )
+    parser.add_argument(
         "--equi_no_warp",
         action="store_true",
         help="equi_hi_lam with --advect: estimate the displacement but do not "

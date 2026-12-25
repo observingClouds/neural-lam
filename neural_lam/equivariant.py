@@ -147,6 +147,14 @@ class EquiInteractionNet(nn.Module):
         s_i += MLP([s_i, M_s, v_i conj(M_v), |M_v|^2])
         v_i += sigmoid(h(ds)) * VectorNorm(CLinear(M_v))
     The edge scalars are updated with m_s (residual), as in InteractionNet.
+
+    vector_mode "interp" (for the decoder): vector messages are a convex
+    combination of the sender vectors, m_v = w_ij * CLinear(v_j) with
+    w_ij = softmax over the incoming edges of i of a learned logit per channel,
+    and v_i += CLinear(M_v) (no edge-frame term, no gate, no VectorNorm). A
+    uniform sender field then gives a uniform M_v: the receiver vectors are an
+    interpolation of the sender vectors and carry no imprint of the sender
+    lattice.
     """
 
     def __init__(
@@ -156,20 +164,27 @@ class EquiInteractionNet(nn.Module):
         hidden_layers: int = 1,
         update_edges: bool = True,
         num_rec: int = None,
+        vector_mode: str = "full",
     ):
         super().__init__()
+        if vector_mode not in ("full", "interp"):
+            raise ValueError(f"unknown vector_mode {vector_mode}")
+        self.vector_mode = vector_mode
         self.vdim = vdim
         self.update_edges = update_edges
         self.num_rec = num_rec
         edge_in = 3 * dim + 8 * vdim
         self.edge_mlp = utils.make_mlp([edge_in] + [dim] * (hidden_layers + 1))
-        self.edge_vec = nn.Linear(dim, 3 * vdim)
         self.send_vec = CLinear(vdim, vdim)
         node_in = 2 * dim + 3 * vdim
         self.node_mlp = utils.make_mlp([node_in] + [dim] * (hidden_layers + 1))
         self.node_vec = CLinear(vdim, vdim)
-        self.node_gate = nn.Linear(dim, vdim)
-        self.vnorm = VectorNorm(vdim)
+        if vector_mode == "full":
+            self.edge_vec = nn.Linear(dim, 3 * vdim)
+            self.node_gate = nn.Linear(dim, vdim)
+            self.vnorm = VectorNorm(vdim)
+        else:
+            self.edge_logit = nn.Linear(dim, vdim)
 
     def forward(self, send, rec, edge_rep, edge_index, e_hat):
         """
@@ -203,10 +218,18 @@ class EquiInteractionNet(nn.Module):
             dim=-1,
         )
         m_s = self.edge_mlp(inv)  # (B, E, C)
-        a = self.edge_vec(m_s)
-        a_frame = a[..., : 2 * self.vdim].unflatten(-1, (self.vdim, 2))
-        gate = torch.sigmoid(a[..., 2 * self.vdim :])
-        m_v = cmul(a_frame, e) + gate[..., None] * self.send_vec(v_j)
+        if self.vector_mode == "full":
+            a = self.edge_vec(m_s)
+            a_frame = a[..., : 2 * self.vdim].unflatten(-1, (self.vdim, 2))
+            gate = torch.sigmoid(a[..., 2 * self.vdim :])
+            m_v = cmul(a_frame, e) + gate[..., None] * self.send_vec(v_j)
+        else:
+            with torch.autocast(device_type=m_s.device.type, enabled=False):
+                logit = self.edge_logit(m_s.float())  # (B, E, Cv)
+                w = pyg.utils.softmax(
+                    logit.permute(1, 0, 2), rec_idx, num_nodes=num_rec, dim=0
+                ).permute(1, 0, 2)
+            m_v = w[..., None].to(v_j.dtype) * self.send_vec(v_j)
 
         agg_s = scatter_sum(m_s, rec_idx, num_rec)
         agg_v = scatter_sum(m_v, rec_idx, num_rec)
@@ -216,9 +239,12 @@ class EquiInteractionNet(nn.Module):
                 dim=-1,
             )
         )
-        dv = torch.sigmoid(self.node_gate(ds))[..., None] * self.vnorm(
-            self.node_vec(agg_v)
-        )
+        if self.vector_mode == "full":
+            dv = torch.sigmoid(self.node_gate(ds))[..., None] * self.vnorm(
+                self.node_vec(agg_v)
+            )
+        else:
+            dv = self.node_vec(agg_v)
         new = (s_rec + ds, v_rec + dv)
         if self.update_edges:
             return new, edge_rep + m_s

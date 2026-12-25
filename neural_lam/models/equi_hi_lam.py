@@ -239,7 +239,13 @@ class EquiHiLAM(BaseHiGraphModel):
         self.eq_g2m = gnn(
             update_edges=False, num_rec=self.num_grid_connected_mesh_nodes
         )
-        self.eq_m2g = gnn(update_edges=False, num_rec=self.num_interior_nodes)
+        # --equi_m2g_vectors interp: the grid vectors interpolate the mesh vectors
+        # (no mesh-scale imprint in the wind, see EquiInteractionNet)
+        self.eq_m2g = gnn(
+            update_edges=False,
+            num_rec=self.num_interior_nodes,
+            vector_mode=getattr(args, "equi_m2g_vectors", "full"),
+        )
         self.eq_init_gnns = nn.ModuleList([gnn() for _ in range(levels - 1)])
         self.eq_read_gnns = nn.ModuleList(
             [gnn(update_edges=False) for _ in range(levels - 1)]

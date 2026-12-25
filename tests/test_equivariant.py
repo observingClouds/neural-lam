@@ -157,3 +157,61 @@ def test_mesh_displacements_and_per_node_disp():
     a = blk((s, v), ei, evec, disp_km=dd)
     b = blk((s, v), ei, evec, disp_km=dd[:, None].expand(1, len(pos), 2))
     assert torch.allclose(a[0], b[0]) and torch.allclose(a[1], b[1])
+
+
+def _m2g_setup(seed=0):
+    """A coarse lattice (mesh) decoded onto a fine one (grid): bipartite edges
+    from every mesh node to the grid nodes within 1.2 mesh spacings."""
+    # Third-party
+    from scipy.spatial import cKDTree
+
+    torch.manual_seed(seed)
+    mesh = lattice(8, spacing=1.0)
+    grid = lattice(30, spacing=0.25) + 0.37
+    pairs = cKDTree(grid).query_ball_point(mesh, 1.2)
+    send = np.concatenate([[j] * len(p) for j, p in enumerate(pairs)])
+    rec = np.concatenate(pairs)
+    # receivers indexed after the senders, as in the models' edge indices
+    ei = torch.tensor(np.stack([send, rec + len(mesh)]), dtype=torch.long)
+    evec = torch.tensor(grid[rec] - mesh[send], dtype=torch.float32)
+    covered = np.zeros(len(grid), bool)
+    covered[rec] = True
+    return len(mesh), len(grid), ei, evec, torch.tensor(covered)
+
+
+def test_interp_vectors_equivariant():
+    nm, ng, ei, evec, _ = _m2g_setup()
+    dim, vdim = 8, 4
+    net = EquiInteractionNet(dim, vdim, update_edges=False, num_rec=ng,
+                             vector_mode="interp").eval()
+    sm, vm = torch.randn(1, nm, dim), torch.randn(1, nm, vdim, 2)
+    sg, vg = torch.randn(1, ng, dim), torch.randn(1, ng, vdim, 2)
+    e_rep = torch.randn(1, ei.shape[1], dim)
+    s1, v1 = net((sm, vm), (sg, vg), e_rep, ei, edge_frame(evec))
+    R = rot(0.7)
+    s2, v2 = net((sm, rotate(vm, R)), (sg, rotate(vg, R)), e_rep, ei,
+                 edge_frame(rotate(evec, R)))
+    assert torch.allclose(s1, s2, atol=1e-4)
+    assert torch.allclose(rotate(v1, R), v2, atol=1e-4)
+
+
+def test_interp_vectors_no_mesh_imprint():
+    """A uniform mesh wind decodes to a uniform grid wind with vector_mode
+    interp; the full mode imprints the mesh lattice."""
+    nm, ng, ei, evec, covered = _m2g_setup()
+    dim, vdim = 8, 4
+    sm = torch.randn(1, 1, dim).expand(1, nm, dim)  # uniform mesh state
+    vm = torch.randn(1, 1, vdim, 2).expand(1, nm, vdim, 2)
+    sg, vg = torch.zeros(1, ng, dim), torch.zeros(1, ng, vdim, 2)
+    e_rep = torch.randn(1, ei.shape[1], dim)  # edge-dependent weights
+
+    spread = {}
+    for mode in ("interp", "full"):
+        torch.manual_seed(1)
+        net = EquiInteractionNet(dim, vdim, update_edges=False, num_rec=ng,
+                                 vector_mode=mode).eval()
+        _, v = net((sm, vm), (sg, vg), e_rep, ei, edge_frame(evec))
+        v = v[0, covered]
+        spread[mode] = (v - v.mean(0)).norm(dim=-1).max().item() / v.norm(dim=-1).mean().item()
+    assert spread["interp"] < 1e-4, spread
+    assert spread["full"] > 0.05, spread
