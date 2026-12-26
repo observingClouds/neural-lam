@@ -516,6 +516,15 @@ def main(input_args=None):
         "(default: qv_2m u_10m v_10m t_2m)",
     )
     parser.add_argument(
+        "--advect_nn_vars",
+        nargs="+",
+        default=[],
+        help="With --advect: state variables warped with nearest-neighbour "
+        "instead of linear interpolation, which keeps all-or-nothing fields "
+        "(cloud water, rain) free of fractional values at their edges "
+        "(default: none)",
+    )
+    parser.add_argument(
         "--synthetic_shift",
         nargs=2,
         type=float,
@@ -593,6 +602,55 @@ def main(input_args=None):
         help="equi_hi_lam with --equi_m2g_vectors gauss: width (km) of the "
         "Gaussian decoder weights; use an m2g graph with enough mesh nodes per "
         "grid node for the kernel to be small at its edge (default: 0.45)",
+    )
+    parser.add_argument(
+        "--equi_gate_vars",
+        nargs="+",
+        default=[],
+        help="equi_hi_lam: all-or-nothing state variables (e.g. tqc_dia "
+        "rain_gsp_rate) with a per-cell gate on the state: new = p * A, p a "
+        "cloud probability trained with binary cross-entropy on x > threshold, "
+        "A >= 0; evaluation outputs the thresholded mask times A (default: none)",
+    )
+    parser.add_argument(
+        "--equi_gate_thresholds",
+        nargs="+",
+        type=float,
+        default=[],
+        help="equi_hi_lam: physical thresholds of --equi_gate_vars (e.g. 1e-3 "
+        "2.8e-5)",
+    )
+    parser.add_argument(
+        "--equi_cloud_inputs",
+        action="store_true",
+        help="equi_hi_lam: the mask (x > threshold) and log amount of "
+        "--equi_gate_vars of both input states as extra interior inputs",
+    )
+    parser.add_argument(
+        "--equi_no_gate",
+        action="store_true",
+        help="equi_hi_lam: with --equi_gate_vars, no gate (only the inputs of "
+        "--equi_cloud_inputs)",
+    )
+    parser.add_argument(
+        "--equi_gate_eval",
+        choices=["hard", "soft"],
+        default="hard",
+        help="equi_hi_lam gate outside training: hard, the thresholded mask "
+        "times A; soft, p * A (default: hard)",
+    )
+    parser.add_argument(
+        "--equi_gate_bce_weight",
+        type=float,
+        default=1.0,
+        help="equi_hi_lam: weight of the gate's binary cross-entropy (default: 1)",
+    )
+    parser.add_argument(
+        "--equi_gate_log_weight",
+        type=float,
+        default=0.1,
+        help="equi_hi_lam: weight of the squared error of log A in cells cloudy "
+        "in the target (default: 0.1)",
     )
     parser.add_argument(
         "--equi_no_warp",

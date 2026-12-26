@@ -165,3 +165,24 @@ def test_boundary_state_columns_roundtrip():
         for got, w in ((prev, -2), (cur, -1)):
             want = (phys[:, j, past + w] - s_mean[i]) / s_std[i]
             np.testing.assert_allclose(got[0, :, i], want, atol=1e-5)
+
+
+def test_warp_nearest_keeps_all_or_nothing_field(setup):
+    """Nearest-neighbour warp: zero shift is the identity, a shifted 0/value
+    field keeps only values of the field (no fractional values at edges), and
+    the moved blobs land where the shifted field has them."""
+    _, n_int, raster, xy = setup
+    f = blobs(xy, channels=1)
+    cloud = np.where(f > 0.8, f, 0.0)  # all-or-nothing
+    field = torch.tensor(cloud, dtype=torch.float32)[None]
+    zero = torch.zeros(1, n_int, 2)
+    assert torch.equal(raster.warp_nearest(field, zero), field[:, :n_int])
+    d = torch.tensor([1.3, -0.7])
+    out = raster.warp_nearest(field, d.expand(1, n_int, 2))[0, :, 0].numpy()
+    assert np.isin(out, cloud.astype(np.float32)).all()
+    # compare with the field moved exactly: cells agree away from cloud edges
+    moved = np.where(blobs(xy - d.numpy(), channels=1) > 0.8, 1, 0)[:n_int, 0]
+    assert np.mean((out > 0) == (moved > 0)) > 0.97
+    lin = raster.warp(field, d.expand(1, n_int, 2))[0, :, 0].numpy()
+    frac = lambda a: np.mean((a > 1e-6) & (a < 0.8))  # noqa: E731
+    assert frac(out) == 0 and frac(lin) > frac(out)

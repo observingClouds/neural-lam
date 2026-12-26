@@ -66,6 +66,15 @@ class BaseGraphModel(ARModel):
             self.advect_channels = [
                 state_names.index(v) for v in args.advect_vars
             ]
+            # variables warped with nearest-neighbour instead of linear
+            # interpolation (all-or-nothing fields: cloud water, rain)
+            nn_vars = list(getattr(args, "advect_nn_vars", None) or [])
+            unknown = set(nn_vars) - set(state_names)
+            if unknown:
+                raise ValueError(
+                    f"--advect_nn_vars {sorted(unknown)} are not state variables"
+                )
+            self.advect_nn_idx = [state_names.index(v) for v in nn_vars]
             self.interior_dim += len(state_names) + 2
         # (GridRaster, DisplacementEstimator) per domain and device
         self._advect_tools = {}
@@ -361,9 +370,14 @@ class BaseGraphModel(ARModel):
         raster, _ = self._advection_tools(prev_state.device)
         _, band_cur = self._band_states(boundary_forcing)
         with torch.autocast(prev_state.device.type, enabled=False):
-            warped = raster.warp(
-                torch.cat([prev_state.float(), band_cur], dim=1), disp
-            )
+            field = torch.cat([prev_state.float(), band_cur], dim=1)
+            warped = raster.warp(field, disp)
+            nn_idx = getattr(self, "advect_nn_idx", [])
+            if nn_idx:
+                warped = warped.clone()
+                warped[..., nn_idx] = raster.warp_nearest(
+                    field[..., nn_idx], disp
+                )
         have = self.current_graph["advect_bnd_cols"][:, 0] >= 0
         warped = torch.where(have, warped, prev_state.float())
         return warped.to(prev_state.dtype), disp.to(prev_state.dtype)

@@ -123,6 +123,32 @@ class EquiHiLAM(BaseHiGraphModel):
         # inverse permutation of [scalar outputs, vector outputs (x, y per pair)]
         order = torch.tensor(scalar_idx + vec_idx)
         self.register_buffer("out_perm", torch.argsort(order), False)
+
+        # -- all-or-nothing fields (cloud water, rain; docs 2o) --
+        # --equi_gate_vars: per-cell gate on the state, new = p * A with cloud
+        # probability p (binary cross-entropy on x > threshold) and amount A >= 0;
+        # evaluation outputs the thresholded mask times A (exact zeros).
+        # --equi_cloud_inputs: mask and log amount of these variables as inputs.
+        gate_vars = list(getattr(args, "equi_gate_vars", None) or [])
+        gate_thr = list(getattr(args, "equi_gate_thresholds", None) or [])
+        if len(gate_vars) != len(gate_thr):
+            raise ValueError("--equi_gate_vars and --equi_gate_thresholds differ in length")
+        for v in gate_vars:
+            if v not in state_names or state_names.index(v) in vec_idx:
+                raise ValueError(f"--equi_gate_vars: {v} is not a scalar state variable")
+        self.cloud_inputs = bool(getattr(args, "equi_cloud_inputs", False))
+        if self.cloud_inputs and not gate_vars:
+            raise ValueError("--equi_cloud_inputs needs --equi_gate_vars")
+        self.use_gate = bool(gate_vars) and not getattr(args, "equi_no_gate", False)
+        self.gate_eval = getattr(args, "equi_gate_eval", "hard")
+        self.gate_bce_weight = getattr(args, "equi_gate_bce_weight", 1.0)
+        self.gate_log_weight = getattr(args, "equi_gate_log_weight", 0.1)
+        self.register_buffer(
+            "gate_idx", torch.tensor([state_names.index(v) for v in gate_vars],
+                                     dtype=torch.long), False
+        )
+        self.register_buffer("gate_thr", torch.tensor(gate_thr, dtype=torch.float32), False)
+        self._gate_aux = None
         num_pairs = len(pairs)
         # common physical scale per pair (state and tendency)
         s_std = self.state_std[self.vec_state_idx]  # (P, 2)
@@ -205,6 +231,8 @@ class EquiHiLAM(BaseHiGraphModel):
             if not self.no_warp:
                 scalar_in += num_scalar_state
         scalar_in += num_vec_in  # |v|^2 of every input vector
+        if self.cloud_inputs:
+            scalar_in += 2 * 2 * len(gate_vars)  # mask, log amount; X_t and X_{t-1}
         self.forcing_dim = forcing_dim
         bnd_static_dim = self.boundary_static_features.shape[1]
         bnd_scalar_in = len(self.bnd_scalar_cols) + bnd_static_dim + num_bnd_vec
@@ -309,6 +337,10 @@ class EquiHiLAM(BaseHiGraphModel):
             [dim] + [dim] * hl + [num_scalar_state], layer_norm=False
         )
         self.eq_out_vec = CLinear(vdim, num_pairs)
+        if self.use_gate:
+            self.eq_gate = utils.make_mlp(
+                [dim] + [dim] * hl + [len(gate_vars)], layer_norm=False
+            )
 
     # ------------------------------------------------------------------
     def _state_vectors(self, state):
@@ -321,6 +353,86 @@ class EquiHiLAM(BaseHiGraphModel):
     def _edges(self, features, edge_index):
         """Edge length (E, 1) and unit vector (E, 2) from graph features."""
         return features[:, :1], edge_frame(features[:, 1:3].float())
+
+    def _gate_phys(self, state):
+        """physical values (B, N, G) of the gated variables of a standardized state"""
+        idx = self.gate_idx
+        return state[..., idx].float() * self.state_std[idx] + self.state_mean[idx]
+
+    def _cloud_features(self, state):
+        """(B, N, 2G): mask (x > threshold) and (log(x + eps) - log(threshold)) / 5"""
+        x = self._gate_phys(state)
+        eps = self.gate_thr / 10
+        mask = (x > self.gate_thr).float()
+        lg = (torch.log(x.clamp(min=0) + eps) - torch.log(self.gate_thr)) / 5.0
+        return torch.cat((mask, lg), dim=-1)
+
+    def _apply_gate(self, new_state, grid_s):
+        """
+        new = p * A for the gated variables (thresholded mask * A in evaluation,
+        unless --equi_gate_eval soft), with A >= 0 the warped state plus the
+        tendency through a smooth ReLU at the scale of the threshold, and p from
+        a gate head on the decoded grid scalars. Returns (new_state, (logits, A))
+        packed as (B, N, 2G) for the loss (see common_step).
+        """
+        idx = self.gate_idx
+        thr = self.gate_thr
+        x = self._gate_phys(new_state)
+        amount = thr * nn.functional.softplus(x / thr)
+        logits = self.eq_gate(grid_s).float()
+        if self.training or self.gate_eval == "soft":
+            out = torch.sigmoid(logits) * amount
+        else:
+            out = (logits > 0).float() * amount
+        new_state = new_state.clone()
+        new_state[..., idx] = (
+            (out - self.state_mean[idx]) / self.state_std[idx]
+        ).to(new_state.dtype)
+        return new_state, torch.cat((logits, amount), dim=-1)
+
+    def common_step(self, batch, num_members=1):
+        """As ARModel.common_step; the gate outputs (logits, amounts) come back
+        through pred_std and are set aside for compute_loss."""
+        prediction, target, pred_std, times = super().common_step(batch, num_members)
+        g = self.gate_idx.numel()
+        if (
+            self.use_gate
+            and isinstance(pred_std, torch.Tensor)
+            and pred_std.dim() == 4
+            and pred_std.shape[-1] == 2 * g
+        ):
+            self._gate_aux = pred_std
+            pred_std = self.per_var_std
+        else:
+            self._gate_aux = None
+        return prediction, target, pred_std, times
+
+    def compute_loss(self, prediction, target, pred_std):
+        """ARModel.compute_loss plus, with the gate, binary cross-entropy of the
+        gate on target > threshold and the squared error of log A in cells that
+        are cloudy in the target (weights --equi_gate_bce_weight,
+        --equi_gate_log_weight), summed over the gated variables."""
+        loss_val, terms = super().compute_loss(prediction, target, pred_std)
+        aux, self._gate_aux = self._gate_aux, None
+        if aux is None:
+            return loss_val, terms
+        g = self.gate_idx.numel()
+        logits, amount = aux[..., :g].float(), aux[..., g:].float()
+        x = self._gate_phys(target)  # (B, steps, N, G)
+        y = (x > self.gate_thr).float()
+        bce = nn.functional.binary_cross_entropy_with_logits(
+            logits, y, reduction="none"
+        ).mean(-2)  # (B, steps, G)
+        eps = self.gate_thr / 10
+        sq = (torch.log(amount + eps) - torch.log(x.clamp(min=0) + eps)) ** 2
+        log_err = (sq * y).sum(-2) / y.sum(-2).clamp(min=1)  # (B, steps, G)
+        extra = self.gate_bce_weight * bce.sum(-1) + self.gate_log_weight * log_err.sum(-1)
+        prefix = "train" if self.training else "val"
+        self.log(f"{prefix}_gate_bce", bce.mean(), sync_dist=True,
+                 batch_size=target.shape[0])
+        self.log(f"{prefix}_gate_log_err", log_err.mean(), sync_dist=True,
+                 batch_size=target.shape[0])
+        return loss_val + extra.to(loss_val.dtype), terms
 
     def _m2g_weights(self, graph):
         """Fixed Gaussian decoder weights (E,) of --equi_m2g_vectors gauss. The
@@ -392,6 +504,9 @@ class EquiHiLAM(BaseHiGraphModel):
                 vecs.append(self._state_vectors(base_state))
             vecs.append((disp / ADVECT_DISP_SCALE_KM)[..., None, :].to(prev_state.dtype))
         vec_i = torch.cat(vecs, dim=-2).to(prev_state.dtype)
+        if self.cloud_inputs:
+            scal.append(self._cloud_features(prev_state).to(prev_state.dtype))
+            scal.append(self._cloud_features(prev_prev_state).to(prev_state.dtype))
         scal.append(self.expand_to_batch(static_i, B))
         scal.append(sq_norm(vec_i))
         s_int = self.eq_interior_embedder(torch.cat(scal, dim=-1))
@@ -565,7 +680,9 @@ class EquiHiLAM(BaseHiGraphModel):
         d_vec = d_vec / self.state_std[self.vec_state_idx]  # standardized
         delta = torch.cat((d_scalar, d_vec.flatten(-2)), dim=-1)[..., self.out_perm]
         new_state = self.get_clamped_new_state(delta, base_state)
-        return new_state, None
+        if not self.use_gate:
+            return new_state, None
+        return self._apply_gate(new_state, grid_s)
 
     def transport_displacements(self, layer: int, level: int, v: torch.Tensor):
         """Departure displacements (km) of a transport block, for diagnostics."""

@@ -126,6 +126,13 @@ class GridRaster(nn.Module):
         self.register_buffer(
             "node_xy", torch.tensor(xy, dtype=torch.float32), persistent=False
         )
+        # the 4 nearest nodes of every pixel (for warp_nearest): the nearest node
+        # of any point is among those of its nearest pixel (some nodes are the
+        # nearest of no pixel centre, so one node per pixel is not enough)
+        _, near4 = cKDTree(xy).query(pix, k=4)
+        self.register_buffer(
+            "pix_near4", torch.tensor(near4, dtype=torch.long), persistent=False
+        )
 
     @property
     def interior_xy(self) -> torch.Tensor:
@@ -217,6 +224,32 @@ class GridRaster(nn.Module):
         out, ok = self.warp_raster(raster, disp, here)
         out = out.to(field.dtype)
         return (out, ok) if return_valid else out
+
+    def warp_nearest(self, field: torch.Tensor, disp: torch.Tensor):
+        """
+        As warp, but with nearest-neighbour instead of linear interpolation:
+        out(x) = field at the node nearest to x - disp(x) (the nearest of the 4
+        nearest nodes of the pixel nearest to the departure point; a zero
+        displacement gives the field itself). Keeps the values of the field, so a
+        field that is either 0 or a value (all-or-nothing cloud, rain) stays so.
+        field: (B, N, C) at all nodes; disp: (B, M, 2) km -> (B, M, C).
+        Departure points outside the valid raster keep the undisplaced value.
+        Differentiable with respect to field, not disp.
+        """
+        ny, nx = self.shape
+        m = disp.shape[1]
+        dep = self.node_xy[None, :m] - disp.float()
+        px = ((dep[..., 0] - self.origin[0]) / self.dx_km).round().long()
+        py = ((dep[..., 1] - self.origin[1]) / self.dx_km).round().long()
+        inside = (px >= 0) & (px < nx) & (py >= 0) & (py < ny)
+        pix = py.clamp(0, ny - 1) * nx + px.clamp(0, nx - 1)  # (B, M)
+        ok = inside & (self.valid.flatten()[pix] > 0.5)
+        cand = self.pix_near4[pix]  # (B, M, 4)
+        dist = ((self.node_xy[cand] - dep[..., None, :]) ** 2).sum(-1)
+        node = torch.gather(cand, -1, dist.argmin(-1, keepdim=True))[..., 0]
+        c = field.shape[-1]
+        out = torch.gather(field, 1, node[..., None].expand(-1, -1, c))
+        return torch.where(ok[..., None], out, field[:, :m])
 
     def warp_raster(
         self,

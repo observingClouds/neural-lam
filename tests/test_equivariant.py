@@ -234,3 +234,53 @@ def test_interp_vectors_no_mesh_imprint():
     assert spread["interp"] < 1e-4, spread
     assert spread["gauss"] < 1e-4, spread
     assert spread["full"] > 0.05, spread
+
+
+class _Gate(torch.nn.Module):
+    """The gate parts of EquiHiLAM on their own (no graph, no datastore)."""
+
+    from neural_lam.models.equi_hi_lam import EquiHiLAM as _M
+
+    _gate_phys = _M._gate_phys
+    _cloud_features = _M._cloud_features
+    _apply_gate = _M._apply_gate
+
+    def __init__(self, dim=8):
+        super().__init__()
+        self.register_buffer("gate_idx", torch.tensor([1, 3]))
+        self.register_buffer("gate_thr", torch.tensor([1e-3, 2.8e-5]))
+        self.register_buffer("state_mean", torch.tensor([0.0, 0.02, 1.0, 1e-5]))
+        self.register_buffer("state_std", torch.tensor([1.0, 0.1, 2.0, 1e-4]))
+        self.eq_gate = torch.nn.Linear(dim, 2)
+        self.gate_eval = "hard"
+
+
+def test_gate_exact_zeros_and_soft_training():
+    torch.manual_seed(0)
+    g = _Gate()
+    state = torch.randn(2, 50, 4)  # standardized; gated values partly negative
+    grid_s = torch.randn(2, 50, 8)
+    g.eval()
+    out, aux = g._apply_gate(state, grid_s)
+    logits, amount = aux[..., :2], aux[..., 2:]
+    phys = out[..., g.gate_idx] * g.state_std[g.gate_idx] + g.state_mean[g.gate_idx]
+    assert (amount >= 0).all()
+    assert torch.allclose(phys[logits <= 0], torch.zeros(()), atol=1e-6)  # exact zeros
+    assert (phys >= -1e-6).all()
+    assert torch.allclose(phys[logits > 0], amount[logits > 0], rtol=1e-4, atol=1e-6)
+    # other variables untouched
+    assert torch.equal(out[..., [0, 2]], state[..., [0, 2]])
+    g.train()
+    out_t, _ = g._apply_gate(state, grid_s)
+    phys_t = out_t[..., g.gate_idx] * g.state_std[g.gate_idx] + g.state_mean[g.gate_idx]
+    assert torch.allclose(phys_t, torch.sigmoid(logits) * amount, rtol=1e-4, atol=1e-7)
+
+
+def test_cloud_features():
+    g = _Gate()
+    phys = torch.tensor([[[0.0, 0.0], [5e-4, 1e-4], [0.5, 1e-3]]])  # (1, 3, 2)
+    state = torch.zeros(1, 3, 4)
+    state[..., g.gate_idx] = (phys - g.state_mean[g.gate_idx]) / g.state_std[g.gate_idx]
+    f = g._cloud_features(state)
+    assert torch.equal(f[..., :2], torch.tensor([[[0.0, 0.0], [0.0, 1.0], [1.0, 1.0]]]))
+    assert (f[0, 1:, 2:] > f[0, :-1, 2:]).all()  # log amount increases
