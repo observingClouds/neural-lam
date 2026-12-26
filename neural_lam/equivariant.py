@@ -155,6 +155,12 @@ class EquiInteractionNet(nn.Module):
     uniform sender field then gives a uniform M_v: the receiver vectors are an
     interpolation of the sender vectors and carry no imprint of the sender
     lattice.
+
+    vector_mode "gauss" (for the decoder): as "interp", but with fixed weights
+    passed to forward as vec_weight (E,), e.g. a normalised Gaussian of the edge
+    length. Learned softmax weights stay sharp and leave an imprint of the
+    sender lattice where the set of senders changes from one receiver to the
+    next; a fixed smooth kernel that is small at the edge of the stencil does not.
     """
 
     def __init__(
@@ -167,7 +173,7 @@ class EquiInteractionNet(nn.Module):
         vector_mode: str = "full",
     ):
         super().__init__()
-        if vector_mode not in ("full", "interp"):
+        if vector_mode not in ("full", "interp", "gauss"):
             raise ValueError(f"unknown vector_mode {vector_mode}")
         self.vector_mode = vector_mode
         self.vdim = vdim
@@ -183,15 +189,17 @@ class EquiInteractionNet(nn.Module):
             self.edge_vec = nn.Linear(dim, 3 * vdim)
             self.node_gate = nn.Linear(dim, vdim)
             self.vnorm = VectorNorm(vdim)
-        else:
+        elif vector_mode == "interp":
             self.edge_logit = nn.Linear(dim, vdim)
 
-    def forward(self, send, rec, edge_rep, edge_index, e_hat):
+    def forward(self, send, rec, edge_rep, edge_index, e_hat, vec_weight=None):
         """
         send, rec: (s (B, N, C), v (B, N, Cv, 2)) of sender and receiver nodes
         edge_rep: (B, E, C) edge scalars
         edge_index: (2, E), row 0 sender, row 1 receiver
         e_hat: (E, 2) unit edge vectors (receiver minus sender), zero if undefined
+        vec_weight: (E,) fixed vector weights, summing to 1 per receiver
+            (vector_mode "gauss" only)
         """
         s_send, v_send = send
         s_rec, v_rec = rec
@@ -223,6 +231,10 @@ class EquiInteractionNet(nn.Module):
             a_frame = a[..., : 2 * self.vdim].unflatten(-1, (self.vdim, 2))
             gate = torch.sigmoid(a[..., 2 * self.vdim :])
             m_v = cmul(a_frame, e) + gate[..., None] * self.send_vec(v_j)
+        elif self.vector_mode == "gauss":
+            if vec_weight is None:
+                raise ValueError("vector_mode gauss needs vec_weight")
+            m_v = vec_weight.to(v_j.dtype)[None, :, None, None] * self.send_vec(v_j)
         else:
             with torch.autocast(device_type=m_s.device.type, enabled=False):
                 logit = self.edge_logit(m_s.float())  # (B, E, Cv)
@@ -249,6 +261,15 @@ class EquiInteractionNet(nn.Module):
         if self.update_edges:
             return new, edge_rep + m_s
         return new
+
+
+def gaussian_edge_weights(length_km, edge_index, num_rec, sigma_km):
+    """Weights exp(-d^2 / (2 sigma^2)) of the edges, normalised to sum to 1 over
+    the incoming edges of each receiver. length_km (E,), edge_index (2, E)."""
+    _, rec = _local_index(edge_index)
+    w = torch.exp(-length_km.double() ** 2 / (2 * sigma_km**2))
+    tot = torch.zeros(num_rec, dtype=w.dtype, device=w.device).index_add_(0, rec, w)
+    return (w / tot[rec]).float()
 
 
 def radius_edges(pos_km: np.ndarray, radius_km: float) -> np.ndarray:

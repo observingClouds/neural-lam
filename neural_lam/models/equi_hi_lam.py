@@ -36,6 +36,7 @@ from ..equivariant import (
     EquiInteractionNet,
     TransportBlock,
     TransportGraphs,
+    gaussian_edge_weights,
     mesh_displacements,
     edge_frame,
     sq_norm,
@@ -240,7 +241,10 @@ class EquiHiLAM(BaseHiGraphModel):
             update_edges=False, num_rec=self.num_grid_connected_mesh_nodes
         )
         # --equi_m2g_vectors interp: the grid vectors interpolate the mesh vectors
-        # (no mesh-scale imprint in the wind, see EquiInteractionNet)
+        # (no mesh-scale imprint in the wind, see EquiInteractionNet); gauss: with
+        # fixed Gaussian weights of the m2g edge length (--equi_m2g_sigma_km)
+        self.m2g_sigma_km = getattr(args, "equi_m2g_sigma_km", 0.45)
+        self._m2g_weight_cache = {}
         self.eq_m2g = gnn(
             update_edges=False,
             num_rec=self.num_interior_nodes,
@@ -317,6 +321,26 @@ class EquiHiLAM(BaseHiGraphModel):
     def _edges(self, features, edge_index):
         """Edge length (E, 1) and unit vector (E, 2) from graph features."""
         return features[:, :1], edge_frame(features[:, 1:3].float())
+
+    def _m2g_weights(self, graph):
+        """Fixed Gaussian decoder weights (E,) of --equi_m2g_vectors gauss. The
+        edge features are lengths divided by the longest mesh edge; the metres per
+        feature unit come from the level-0 mesh edges and node positions (m)."""
+        feat = graph["m2g_features"]
+        key = (id(feat), tuple(feat.shape), str(feat.device))
+        if key not in self._m2g_weight_cache:
+            pos = graph["mesh_static_features"][0].double()
+            ei = graph["m2m_edge_index"][0]
+            ei = ei - ei.min()
+            d_m = (pos[ei[1]] - pos[ei[0]]).norm(dim=-1)
+            f = graph["m2m_features"][0][:, 0].double()
+            m_per_unit = (d_m / f).median()
+            length_km = graph["m2g_features"][:, 0].double() * m_per_unit / 1000.0
+            self._m2g_weight_cache[key] = gaussian_edge_weights(
+                length_km, graph["m2g_edge_index"], self.num_interior_nodes,
+                self.m2g_sigma_km,
+            )
+        return self._m2g_weight_cache[key]
 
     def _level_transport(self, level, device):
         pos = self.current_graph["mesh_static_features"][level]
@@ -525,7 +549,12 @@ class EquiHiLAM(BaseHiGraphModel):
 
         # -- decode --
         grid_s, grid_v = self.eq_m2g(
-            mesh[0], grid_rep, m2g_rep, graph["m2g_edge_index"], m2g_e
+            mesh[0], grid_rep, m2g_rep, graph["m2g_edge_index"], m2g_e,
+            vec_weight=(
+                self._m2g_weights(graph)
+                if self.eq_m2g.vector_mode == "gauss"
+                else None
+            ),
         )
 
         # -- outputs: scalar tendencies and wind tendency vectors --

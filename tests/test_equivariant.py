@@ -10,6 +10,7 @@ from neural_lam.equivariant import (
     EquiInteractionNet,
     TransportBlock,
     edge_frame,
+    gaussian_edge_weights,
     mesh_displacements,
     radius_edges,
 )
@@ -182,17 +183,33 @@ def _m2g_setup(seed=0):
 def test_interp_vectors_equivariant():
     nm, ng, ei, evec, _ = _m2g_setup()
     dim, vdim = 8, 4
-    net = EquiInteractionNet(dim, vdim, update_edges=False, num_rec=ng,
-                             vector_mode="interp").eval()
-    sm, vm = torch.randn(1, nm, dim), torch.randn(1, nm, vdim, 2)
-    sg, vg = torch.randn(1, ng, dim), torch.randn(1, ng, vdim, 2)
-    e_rep = torch.randn(1, ei.shape[1], dim)
-    s1, v1 = net((sm, vm), (sg, vg), e_rep, ei, edge_frame(evec))
-    R = rot(0.7)
-    s2, v2 = net((sm, rotate(vm, R)), (sg, rotate(vg, R)), e_rep, ei,
-                 edge_frame(rotate(evec, R)))
-    assert torch.allclose(s1, s2, atol=1e-4)
-    assert torch.allclose(rotate(v1, R), v2, atol=1e-4)
+    w = gaussian_edge_weights(evec.norm(dim=-1), ei, ng, 0.5)
+    for mode in ("interp", "gauss"):
+        net = EquiInteractionNet(dim, vdim, update_edges=False, num_rec=ng,
+                                 vector_mode=mode).eval()
+        sm, vm = torch.randn(1, nm, dim), torch.randn(1, nm, vdim, 2)
+        sg, vg = torch.randn(1, ng, dim), torch.randn(1, ng, vdim, 2)
+        e_rep = torch.randn(1, ei.shape[1], dim)
+        s1, v1 = net((sm, vm), (sg, vg), e_rep, ei, edge_frame(evec), vec_weight=w)
+        R = rot(0.7)
+        s2, v2 = net((sm, rotate(vm, R)), (sg, rotate(vg, R)), e_rep, ei,
+                     edge_frame(rotate(evec, R)), vec_weight=w)
+        assert torch.allclose(s1, s2, atol=1e-4), mode
+        assert torch.allclose(rotate(v1, R), v2, atol=1e-4), mode
+
+
+def test_gaussian_edge_weights():
+    nm, ng, ei, evec, covered = _m2g_setup()
+    d = evec.norm(dim=-1)
+    w = gaussian_edge_weights(d, ei, ng, 0.5)
+    rec = ei[1] - ei[1].min()
+    tot = torch.zeros(ng).index_add_(0, rec, w)
+    assert torch.allclose(tot[covered], torch.ones(int(covered.sum())), atol=1e-6)
+    # nearer senders weigh more
+    i = rec[0]
+    sel = rec == i
+    order = torch.argsort(d[sel])
+    assert (w[sel][order].diff() <= 1e-7).all()
 
 
 def test_interp_vectors_no_mesh_imprint():
@@ -206,12 +223,14 @@ def test_interp_vectors_no_mesh_imprint():
     e_rep = torch.randn(1, ei.shape[1], dim)  # edge-dependent weights
 
     spread = {}
-    for mode in ("interp", "full"):
+    w = gaussian_edge_weights(evec.norm(dim=-1), ei, ng, 0.5)
+    for mode in ("interp", "gauss", "full"):
         torch.manual_seed(1)
         net = EquiInteractionNet(dim, vdim, update_edges=False, num_rec=ng,
                                  vector_mode=mode).eval()
-        _, v = net((sm, vm), (sg, vg), e_rep, ei, edge_frame(evec))
+        _, v = net((sm, vm), (sg, vg), e_rep, ei, edge_frame(evec), vec_weight=w)
         v = v[0, covered]
         spread[mode] = (v - v.mean(0)).norm(dim=-1).max().item() / v.norm(dim=-1).mean().item()
     assert spread["interp"] < 1e-4, spread
+    assert spread["gauss"] < 1e-4, spread
     assert spread["full"] > 0.05, spread

@@ -577,12 +577,22 @@ def main(input_args=None):
     )
     parser.add_argument(
         "--equi_m2g_vectors",
-        choices=["full", "interp"],
+        choices=["full", "interp", "gauss"],
         default="full",
         help="equi_hi_lam: vector messages of the decoder (m2g). full: edge-frame "
         "and sender terms, gated and normalised update; interp: a convex "
         "combination of the mesh vectors (learned weights summing to 1 per "
-        "grid node), linear update, no mesh-scale imprint (default: full)",
+        "grid node), linear update; gauss: as interp with fixed Gaussian "
+        "weights of the edge length (--equi_m2g_sigma_km), which leave no "
+        "imprint of the mesh (default: full)",
+    )
+    parser.add_argument(
+        "--equi_m2g_sigma_km",
+        type=float,
+        default=0.45,
+        help="equi_hi_lam with --equi_m2g_vectors gauss: width (km) of the "
+        "Gaussian decoder weights; use an m2g graph with enough mesh nodes per "
+        "grid node for the kernel to be small at its edge (default: 0.45)",
     )
     parser.add_argument(
         "--equi_no_warp",
